@@ -557,7 +557,7 @@ public readonly unsafe ref struct Box3DSoaFacts
 
 internal static unsafe partial class Box3DSoaNative
 {
-    private const string Library = Box3DNative.LibraryName;
+    private const string Library = "ymir_box3d";
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -979,6 +979,7 @@ public readonly unsafe struct Box3DSoaView
 public sealed class Box3DSoaWorld : IDisposable
 {
     private const uint ExpectedAbi = 21;
+    private static int s_abiVerified;
     private nint _handle;
 
     /// <summary>The gravity (m/s^2) this world was created with; native has no setter, so this copy cannot disagree.</summary>
@@ -992,6 +993,19 @@ public sealed class Box3DSoaWorld : IDisposable
         int capacity, float gravityX = 0f, float gravityY = -10f, float gravityZ = 0f, int jointCapacity = 0,
         int? factCapacity = null, float hitThreshold = 1f, Box3DSoaParticleCapacities? particles = null)
     {
+        EnsureNativeAbi();
+
+        var caps = particles.GetValueOrDefault();
+        Check(Box3DSoaNative.ymir_box3d_soa_create(capacity, jointCapacity, gravityX, gravityY, gravityZ, factCapacity ?? checked(capacity * 4), hitThreshold, particles.HasValue ? &caps : null, out _handle));
+        Gravity = (gravityX, gravityY, gravityZ);
+    }
+
+    private static void EnsureNativeAbi()
+    {
+        if (Volatile.Read(ref s_abiVerified) != 0)
+        {
+            return;
+        }
         RequireNativeAbi(Box3DSoaNative.ymir_box3d_soa_get_abi_version());
         static uint Size(uint which) => Box3DSoaNative.ymir_box3d_soa_get_particle_desc_size(which);
         if (Box3DSoaNative.ymir_box3d_soa_get_view_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaViewNative>() ||
@@ -1012,10 +1026,7 @@ public sealed class Box3DSoaWorld : IDisposable
         {
             throw new InvalidOperationException("The native Ymir Box3D SoA ABI does not match this build.");
         }
-
-        var caps = particles.GetValueOrDefault();
-        Check(Box3DSoaNative.ymir_box3d_soa_create(capacity, jointCapacity, gravityX, gravityY, gravityZ, factCapacity ?? checked(capacity * 4), hitThreshold, particles.HasValue ? &caps : null, out _handle));
-        Gravity = (gravityX, gravityY, gravityZ);
+        Volatile.Write(ref s_abiVerified, 1);
     }
 
     /// <summary>Fails closed when the native library is not the ABI this build expects, in either direction.</summary>
