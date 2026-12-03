@@ -5,8 +5,7 @@
 // place through `ymir_box3d_soa_get_view`: the pointers are stable for the world's whole life
 // (capacities are fixed at creation) and the state lanes change only inside `ymir_box3d_soa_step`.
 //
-// This world is not the retained planar session in ymir_box3d.c: that one locks Y, zeroes gravity
-// and hands out an array of structs by copy. See docs/soa-world.md.
+// See docs/soa-world.md.
 
 #include <box3d/base.h>
 #include <box3d/box3d.h>
@@ -15,7 +14,6 @@
 #include <box3d/types.h>
 
 #include "ymir_particles.h"
-#include "ymir_world_lock.h"
 
 #include <assert.h>
 #include <float.h>
@@ -23,6 +21,40 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Process-wide lock around Box3D world creation and destruction. b3CreateWorld and b3DestroyWorld scan
+// and rewrite the global world pool (b3_worlds) with no synchronization, so two threads creating worlds
+// at once can claim the same slot and corrupt it. Stepping and every other call touch only the caller's
+// own world and stay unlocked. A single world is still not thread-safe.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static SRWLOCK ymir_world_pool_lock = SRWLOCK_INIT;
+#define YMIR_WORLD_POOL_LOCK() AcquireSRWLockExclusive(&ymir_world_pool_lock)
+#define YMIR_WORLD_POOL_UNLOCK() ReleaseSRWLockExclusive(&ymir_world_pool_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t ymir_world_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+#define YMIR_WORLD_POOL_LOCK() pthread_mutex_lock(&ymir_world_pool_lock)
+#define YMIR_WORLD_POOL_UNLOCK() pthread_mutex_unlock(&ymir_world_pool_lock)
+#endif
+
+static b3WorldId ymir_create_world_locked(const b3WorldDef* def)
+{
+    YMIR_WORLD_POOL_LOCK();
+    b3WorldId world_id = b3CreateWorld(def);
+    YMIR_WORLD_POOL_UNLOCK();
+    return world_id;
+}
+
+static void ymir_destroy_world_locked(b3WorldId world_id)
+{
+    YMIR_WORLD_POOL_LOCK();
+    b3DestroyWorld(world_id);
+    YMIR_WORLD_POOL_UNLOCK();
+}
 
 #if defined(_WIN32)
 #define YMIR_EXPORT __declspec(dllexport)
