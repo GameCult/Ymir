@@ -1,13 +1,7 @@
 # GameCult.Ymir.Box3D
 
-This is Ymir's private managed/native boundary for pinned Box3D v0.1.0. It is
-installed transitively by Ymir; products and clients should reference Ymir's
-typed session contracts instead of this package.
+Managed and native 3D SoA rigid-body + PBD/SPH particle boundary around pinned Box3D (`extern/box3d`), consumed by `Lodur` and `BadDaySimulator`.
 
-The package includes the compiled native facade under `runtimes/<rid>/native`.
-Package consumers do not need CMake, a C compiler, or the Box3D submodule.
-Missing or ABI-incompatible native assets fail closed when Ymir opens a physics
-session.
+The NuGet package bundles the compiled native library under `runtimes/<rid>/native`, so package consumers do not need CMake, a C compiler, or the Box3D submodule. Source builds use CMake to compile `native/Ymir.Box3D` (`ymir_box3d_soa.c`, `ymir_particles.c`, and `extern/box3d`).
 
-Source builds of Ymir use CMake to compile the pinned submodule. Box3D is MIT
-licensed; its license is included in the package.
+Box3D is MIT licensed; its license is included in the package.
