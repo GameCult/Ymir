@@ -237,7 +237,7 @@ public sealed class Box3DSoaTerrainTests
     }
 
     [Fact]
-    public void Invalid_heightfield_and_mesh_inputs_are_refused_cleanly()
+    public unsafe void Invalid_heightfield_and_mesh_inputs_are_refused_cleanly()
     {
         using var world = new Box3DSoaWorld(capacity: 2);
         var heights = new float[4];
@@ -253,6 +253,17 @@ public sealed class Box3DSoaTerrainTests
             world.AddStaticHeightField(1, (0f, 0f, 0f), [0f, float.NaN, 0f, 0f], 2, 2, (1f, 1f, 1f), -1f, 1f));
         Assert.Throws<ArgumentException>(() =>
             world.AddStaticHeightField(1, (0f, 0f, 0f), new float[3], 2, 2, (1f, 1f, 1f), -1f, 1f));
+        // Height range and scaled-bound float overflow / >= 1e5f limits.
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticHeightField(1, (0f, 0f, 0f), heights, 2, 2, (1f, 1f, 1f), -2e38f, 2e38f));
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticHeightField(1, (0f, 0f, 0f), heights, 2, 2, (1e5f, 1f, 1f), -1f, 1f));
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticHeightField(1, (0f, 0f, 0f), heights, 2, 2, (1f, 1f, 1e5f), -1f, 1f));
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticHeightField(1, (0f, 0f, 0f), heights, 2, 2, (1f, 1e4f, 1f), -10f, 10f));
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticHeightField(1, (0f, 0f, 0f), heights, 2, 2, (1f, 1e20f, 1f), 1e20f, 1e20f));
 
         Assert.Throws<InvalidOperationException>(() =>
             world.AddStaticMesh(2, (0f, 0f, 0f), vertices.AsSpan(0, 2), [0, 1, 0]));
@@ -262,6 +273,31 @@ public sealed class Box3DSoaTerrainTests
             world.AddStaticMesh(2, (0f, 0f, 0f), [Vector3.Zero, new(float.NaN, 0f, 0f), Vector3.UnitZ], [0, 1, 2]));
         Assert.Throws<ArgumentException>(() =>
             world.AddStaticMesh(2, (0f, 0f, 0f), vertices, [0, 1]));
+        // Degenerate meshes (collinear or repeated-index triangles) and out-of-bounds vertex coordinates must be refused before b3CreateMesh.
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticMesh(2, (0f, 0f, 0f), [Vector3.Zero, Vector3.UnitX, new(2f, 0f, 0f)], [0, 1, 2]));
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticMesh(2, (0f, 0f, 0f), [Vector3.Zero, Vector3.UnitX, Vector3.UnitZ], [0, 1, 0, 1, 2, 2]));
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticMesh(2, (0f, 0f, 0f), [Vector3.Zero, new(1.5e5f, 0f, 0f), Vector3.UnitZ], [0, 1, 2]));
+        Assert.Throws<InvalidOperationException>(() =>
+            world.AddStaticMesh(2, (0f, 0f, 0f), [Vector3.Zero, new(50000f, 0f, 0f), Vector3.UnitZ], [0, 1, 2]));
+
+        // Native cap refusals (YMIR_SOA_INVALID_ARGUMENT == 1) without allocating 200+ MB in tests.
+        var nativeHandle = (nint)typeof(Box3DSoaWorld)
+            .GetField("_handle", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(world)!;
+        fixed (float* hPtr = heights)
+        fixed (Vector3* vPtr = vertices)
+        fixed (int* iPtr = indices)
+        {
+            Assert.Equal(1, Box3DSoaNative.ymir_box3d_soa_add_static_heightfield(
+                nativeHandle, 3, 0f, 0f, 0f, hPtr, 8192, 8193, 1f, 1f, 1f, -1f, 1f, 0.6f, 0f, 0, out _));
+            Assert.Equal(1, Box3DSoaNative.ymir_box3d_soa_add_static_mesh(
+                nativeHandle, 4, 0f, 0f, 0f, (float*)vPtr, vertices.Length, iPtr, 16 * 1024 * 1024 + 1, 0.6f, 0f, 0, out _));
+            Assert.Equal(1, Box3DSoaNative.ymir_box3d_soa_add_static_mesh(
+                nativeHandle, 5, 0f, 0f, 0f, (float*)vPtr, 32 * 1024 * 1024 + 1, iPtr, 1, 0.6f, 0f, 0, out _));
+        }
 
         // Valid additions still fit because refusals consumed no slots.
         world.AddStaticHeightField(10, (0f, 0f, 0f), heights, 2, 2, (1f, 1f, 1f), -1f, 1f);

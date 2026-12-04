@@ -1128,12 +1128,24 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_heightfield(
     float min_height, float max_height, float friction, float restitution, uint64_t material_id, int32_t* index)
 {
     if (world == NULL || heights == NULL || count_x < 2 || count_z < 2 ||
-        (int64_t)count_x * (int64_t)count_z > (int64_t)INT32_MAX / 2 || !ymir_soa_finite(origin_x) ||
+        (int64_t)count_x * (int64_t)count_z > 64LL * 1024 * 1024 || !ymir_soa_finite(origin_x) ||
         !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) || !ymir_soa_finite(scale_x) ||
         !ymir_soa_finite(scale_y) || !ymir_soa_finite(scale_z) || scale_x <= 0.0f || scale_y <= 0.0f ||
         scale_z <= 0.0f || !ymir_soa_finite(min_height) || !ymir_soa_finite(max_height) ||
         min_height > max_height || !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) ||
         friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    float height_range = max_height - min_height;
+    float extent_x = scale_x * (float)(count_x - 1);
+    float extent_z = scale_z * (float)(count_z - 1);
+    float scaled_min_y = scale_y * min_height;
+    float scaled_max_y = scale_y * max_height;
+    float scaled_range_y = scale_y * height_range;
+    if (!ymir_soa_finite(height_range) || !ymir_soa_finite(extent_x) || !ymir_soa_finite(extent_z) ||
+        !ymir_soa_finite(scaled_min_y) || !ymir_soa_finite(scaled_max_y) || !ymir_soa_finite(scaled_range_y) ||
+        fabsf(extent_x) >= 1e5f || fabsf(extent_z) >= 1e5f || fabsf(scaled_range_y) >= 1e5f)
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
@@ -1209,7 +1221,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
     float friction, float restitution, uint64_t material_id, int32_t* index)
 {
     if (world == NULL || vertices_xyz == NULL || triangle_indices == NULL || vertex_count < 3 || triangle_count <= 0 ||
-        (int64_t)vertex_count * 3 > (int64_t)INT32_MAX || (int64_t)triangle_count * 3 > (int64_t)INT32_MAX ||
+        vertex_count > 32 * 1024 * 1024 || triangle_count > 16 * 1024 * 1024 ||
         !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
         !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
     {
@@ -1218,7 +1230,8 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
     int32_t float_count = vertex_count * 3;
     for (int32_t k = 0; k < float_count; ++k)
     {
-        if (!ymir_soa_finite(vertices_xyz[k]))
+        float v = vertices_xyz[k];
+        if (!ymir_soa_finite(v) || fabsf(v) >= 50000.0f)
         {
             return YMIR_SOA_INVALID_ARGUMENT;
         }
@@ -1230,6 +1243,40 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
         {
             return YMIR_SOA_INVALID_ARGUMENT;
         }
+    }
+    int has_valid_triangle = 0;
+    for (int32_t t = 0; t < triangle_count; ++t)
+    {
+        int32_t i0 = triangle_indices[(size_t)t * 3 + 0];
+        int32_t i1 = triangle_indices[(size_t)t * 3 + 1];
+        int32_t i2 = triangle_indices[(size_t)t * 3 + 2];
+        if (i0 == i1 || i1 == i2 || i2 == i0)
+        {
+            continue;
+        }
+        const float* p0 = &vertices_xyz[(size_t)i0 * 3];
+        const float* p1 = &vertices_xyz[(size_t)i1 * 3];
+        const float* p2 = &vertices_xyz[(size_t)i2 * 3];
+        float e1x = p1[0] - p0[0];
+        float e1y = p1[1] - p0[1];
+        float e1z = p1[2] - p0[2];
+        float e2x = p2[0] - p0[0];
+        float e2y = p2[1] - p0[1];
+        float e2z = p2[2] - p0[2];
+        float cx = e1y * e2z - e1z * e2y;
+        float cy = e1z * e2x - e1x * e2z;
+        float cz = e1x * e2y - e1y * e2x;
+        float len_sq = cx * cx + cy * cy + cz * cz;
+        if (ymir_soa_finite(cx) && ymir_soa_finite(cy) && ymir_soa_finite(cz) &&
+            ymir_soa_finite(len_sq) && len_sq > 1e-10f)
+        {
+            has_valid_triangle = 1;
+            break;
+        }
+    }
+    if (!has_valid_triangle)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
     }
     int32_t status = ymir_soa_check_static_slot(world, stable_id);
     if (status != YMIR_SOA_OK)
