@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Ymir.Box3D;
@@ -12,7 +14,11 @@ public enum Box3DSoaKind : uint
     /// <summary>A kinematic body with no shape: it never collides or is hit, and only <see cref="Box3DSoaWorld.SetAnchorTarget"/> moves it.</summary>
     Anchor = 4,
     /// <summary>The kind lane of a removed body (a tombstone, from RemoveBody): every other lane reads 0 and the parent -1.</summary>
-    Removed = 5
+    Removed = 5,
+    /// <summary>A static heightfield terrain body whose native heightfield data is owned by the world until removed or disposed.</summary>
+    StaticHeightField = 6,
+    /// <summary>A static triangle mesh body whose native mesh data is owned by the world until removed or disposed.</summary>
+    StaticMesh = 7
 }
 
 public enum Box3DSoaJointKind : uint
@@ -605,6 +611,20 @@ internal static unsafe partial class Box3DSoaNative
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_add_static_heightfield(
+        nint world, ulong stableId, float originX, float originY, float originZ,
+        float* heights, int countX, int countZ, float scaleX, float scaleY, float scaleZ,
+        float minHeight, float maxHeight, float friction, float restitution, ulong materialId, out int index);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_add_static_mesh(
+        nint world, ulong stableId, float originX, float originY, float originZ,
+        float* verticesXyz, int vertexCount, int* triangleIndices, int triangleCount,
+        float friction, float restitution, ulong materialId, out int index);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int ymir_box3d_soa_add_joint(nint world, in Box3DSoaJointDesc desc, out int index);
 
     [LibraryImport(Library)]
@@ -1087,6 +1107,53 @@ public sealed class Box3DSoaWorld : IDisposable
             default, friction, restitution, -1, 0, 0f, materialId));
 
     /// <summary>
+    /// Adds a static heightfield body at <paramref name="origin"/> with <paramref name="countX"/> columns along X
+    /// and <paramref name="countZ"/> rows along Z (<c>heights[z * countX + x]</c>), scaled by <paramref name="scale"/>
+    /// with CCW top-facing triangles. The native world owns the compiled heightfield until removed or disposed.
+    /// </summary>
+    public unsafe Box3DSoaBodyHandle AddStaticHeightField(
+        ulong stableId, (float X, float Y, float Z) origin, ReadOnlySpan<float> heights, int countX, int countZ,
+        (float X, float Y, float Z) scale, float minHeight, float maxHeight,
+        float friction = 0.6f, float restitution = 0f, ulong materialId = 0)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        if (countX >= 2 && countZ >= 2 && (long)heights.Length != (long)countX * countZ)
+            throw new ArgumentException("Heights length must equal countX * countZ.", nameof(heights));
+        fixed (float* h = heights)
+        {
+            Check(Box3DSoaNative.ymir_box3d_soa_add_static_heightfield(
+                _handle, stableId, origin.X, origin.Y, origin.Z,
+                countX >= 2 && countZ >= 2 ? h : null, countX, countZ,
+                scale.X, scale.Y, scale.Z, minHeight, maxHeight, friction, restitution, materialId, out var index));
+            return BodyHandleOf(index);
+        }
+    }
+
+    /// <summary>
+    /// Adds a static triangle mesh body at <paramref name="origin"/> with CCW outward-facing triangles.
+    /// The native world owns the compiled mesh BVH until removed or disposed.
+    /// </summary>
+    public unsafe Box3DSoaBodyHandle AddStaticMesh(
+        ulong stableId, (float X, float Y, float Z) origin, ReadOnlySpan<Vector3> vertices,
+        ReadOnlySpan<int> triangleIndices, float friction = 0.6f, float restitution = 0f, ulong materialId = 0)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        if (Unsafe.SizeOf<Vector3>() != sizeof(float) * 3)
+            throw new InvalidOperationException("Unexpected Vector3 layout.");
+        if (triangleIndices.Length % 3 != 0)
+            throw new ArgumentException("Triangle indices length must be a multiple of 3.", nameof(triangleIndices));
+        fixed (Vector3* v = vertices)
+        fixed (int* idx = triangleIndices)
+        {
+            Check(Box3DSoaNative.ymir_box3d_soa_add_static_mesh(
+                _handle, stableId, origin.X, origin.Y, origin.Z,
+                (float*)v, vertices.Length, idx, triangleIndices.Length / 3,
+                friction, restitution, materialId, out var index));
+            return BodyHandleOf(index);
+        }
+    }
+
+    /// <summary>
     /// Adds a dynamic capsule: a segment of <paramref name="halfLength"/> either side of the centre along
     /// the body's local Y, swept by <paramref name="radius"/>. <paramref name="rotation"/> is a unit quaternion
     /// x y z w; the default (all zero) means identity.
@@ -1522,6 +1589,11 @@ public sealed class Box3DSoaWorld : IDisposable
     {
         ObjectDisposedException.ThrowIf(_handle == 0, this);
         Check(Box3DSoaNative.ymir_box3d_soa_add_body(_handle, desc, out var index));
+        return BodyHandleOf(index);
+    }
+
+    private unsafe Box3DSoaBodyHandle BodyHandleOf(int index)
+    {
         Check(Box3DSoaNative.ymir_box3d_soa_get_view(_handle, out var v));
         return new Box3DSoaBodyHandle(index, v.BodyGeneration[index]);
     }

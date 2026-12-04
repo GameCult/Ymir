@@ -82,7 +82,9 @@ enum
     YMIR_SOA_KIND_CAPSULE = 2,
     YMIR_SOA_KIND_BOX = 3,
     YMIR_SOA_KIND_ANCHOR = 4,
-    YMIR_SOA_KIND_REMOVED = 5 // a removed body's lane (remove_body): never accepted by add_body
+    YMIR_SOA_KIND_REMOVED = 5, // a removed body's lane (remove_body): never accepted by add_body
+    YMIR_SOA_KIND_STATIC_HEIGHTFIELD = 6,
+    YMIR_SOA_KIND_STATIC_MESH = 7
 };
 
 enum
@@ -493,6 +495,8 @@ typedef struct ymir_box3d_soa_world
     int32_t joint_capacity;
     uint64_t step_count;
     b3BodyId* bodies;
+    b3HeightFieldData** heightfields; // `capacity` entries: owned per slot for YMIR_SOA_KIND_STATIC_HEIGHTFIELD
+    b3MeshData** meshes;              // `capacity` entries: owned per slot for YMIR_SOA_KIND_STATIC_MESH
     uint64_t* stable_id;
     uint32_t* kind;
     int32_t* parent;
@@ -678,6 +682,28 @@ YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_facts_size(void)
 
 static void ymir_soa_free(ymir_box3d_soa_world* world)
 {
+    if (world->heightfields != NULL)
+    {
+        for (int i = 0; i < world->capacity; ++i)
+        {
+            if (world->heightfields[i] != NULL)
+            {
+                b3DestroyHeightField(world->heightfields[i]);
+            }
+        }
+        free(world->heightfields);
+    }
+    if (world->meshes != NULL)
+    {
+        for (int i = 0; i < world->capacity; ++i)
+        {
+            if (world->meshes[i] != NULL)
+            {
+                b3DestroyMesh(world->meshes[i]);
+            }
+        }
+        free(world->meshes);
+    }
     free(world->bodies);
     free(world->stable_id);
     free(world->kind);
@@ -752,6 +778,8 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
     size_t n = (size_t)capacity;
     size_t m = (size_t)joint_capacity > 0 ? (size_t)joint_capacity : 1; // calloc(0) may return NULL
     world->bodies = (b3BodyId*)calloc(n, sizeof(b3BodyId));
+    world->heightfields = (b3HeightFieldData**)calloc(n, sizeof(b3HeightFieldData*));
+    world->meshes = (b3MeshData**)calloc(n, sizeof(b3MeshData*));
     world->stable_id = (uint64_t*)calloc(n, sizeof(uint64_t));
     world->kind = (uint32_t*)calloc(n, sizeof(uint32_t));
     world->parent = (int32_t*)calloc(n, sizeof(int32_t));
@@ -800,7 +828,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
         world->end_facts == NULL || world->touching_facts == NULL || world->hit_facts == NULL || world->overload_facts == NULL || world->contact_scratch == NULL ||
         world->body_removed_facts == NULL || world->body_removed_pending == NULL || world->joint_removed_facts == NULL ||
         world->joint_removed_pending == NULL || world->retired_shapes == NULL ||
-        world->bodies == NULL || world->stable_id == NULL || world->kind == NULL || world->parent == NULL ||
+        world->bodies == NULL || world->heightfields == NULL || world->meshes == NULL || world->stable_id == NULL || world->kind == NULL || world->parent == NULL ||
         world->limb == NULL || world->size == NULL || world->lanes == NULL || world->joints == NULL || world->joint_kind == NULL ||
         world->joint_body_a == NULL || world->joint_body_b == NULL || world->joint_local_a == NULL || world->joint_local_origin_a == NULL ||
         world->joint_local_b == NULL || world->joint_lanes == NULL || world->joint_removed_at == NULL ||
@@ -940,6 +968,64 @@ static int32_t ymir_soa_check_body(const ymir_box3d_soa_world* world, const ymir
     return YMIR_SOA_OK;
 }
 
+static int32_t ymir_soa_check_static_slot(const ymir_box3d_soa_world* world, uint64_t stable_id)
+{
+    if (ymir_soa_body_slot(world) < 0)
+    {
+        return YMIR_SOA_FULL;
+    }
+    for (int i = 0; i < world->count; ++i)
+    {
+        if (world->kind[i] != YMIR_SOA_KIND_REMOVED && world->stable_id[i] == stable_id)
+        {
+            return YMIR_SOA_DUPLICATE_ID;
+        }
+    }
+    return YMIR_SOA_OK;
+}
+
+static b3ShapeDef ymir_soa_static_shape_def(
+    uint64_t stable_id, float friction, float restitution, uint64_t material_id)
+{
+    b3ShapeDef shape_def = b3DefaultShapeDef();
+    shape_def.userData = (void*)(uintptr_t)stable_id;
+    shape_def.enableContactEvents = true; // off by default in Box3D
+    shape_def.enableHitEvents = true;
+    shape_def.baseMaterial.userMaterialId = material_id;
+    shape_def.baseMaterial.friction = friction;
+    shape_def.baseMaterial.restitution = restitution;
+    return shape_def;
+}
+
+static void ymir_soa_commit_static_slot(
+    ymir_box3d_soa_world* world, int slot, b3BodyId body, uint32_t kind, uint64_t stable_id, uint64_t material_id,
+    b3HeightFieldData* hf, b3MeshData* mesh, int32_t* index)
+{
+    if (slot == world->count)
+    {
+        world->count++;
+    }
+    world->bodies[slot] = body;
+    world->heightfields[slot] = hf;
+    world->meshes[slot] = mesh;
+    world->stable_id[slot] = stable_id;
+    world->kind[slot] = kind;
+    world->parent[slot] = -1;
+    world->limb[slot] = 0;
+    world->contact_count[slot] = 0;
+    world->material_id[slot] = material_id;
+    world->mass[slot] = 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        world->size[(size_t)k * (size_t)world->capacity + (size_t)slot] = 0.0f;
+    }
+    ymir_soa_refresh(world, slot);
+    if (index != NULL)
+    {
+        *index = slot;
+    }
+}
+
 // Creates one body from a descriptor. Box3D owns mass: it follows from `density` and the shape.
 YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
     ymir_box3d_soa_world* world, const ymir_box3d_soa_body_desc* d, int32_t* index)
@@ -1031,6 +1117,225 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
     {
         *index = i;
     }
+    return YMIR_SOA_OK;
+}
+
+// Creates a static heightfield body at `origin` with CCW top-facing triangles (`clockwiseWinding = false`).
+// `ymir_box3d_soa_world` owns the `b3HeightFieldData*` for the slot's life and destroys it after the body on remove/destroy.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_heightfield(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    const float* heights, int32_t count_x, int32_t count_z, float scale_x, float scale_y, float scale_z,
+    float min_height, float max_height, float friction, float restitution, uint64_t material_id, int32_t* index)
+{
+    if (world == NULL || heights == NULL || count_x < 2 || count_z < 2 ||
+        (int64_t)count_x * (int64_t)count_z > 64LL * 1024 * 1024 || !ymir_soa_finite(origin_x) ||
+        !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) || !ymir_soa_finite(scale_x) ||
+        !ymir_soa_finite(scale_y) || !ymir_soa_finite(scale_z) || scale_x <= 0.0f || scale_y <= 0.0f ||
+        scale_z <= 0.0f || !ymir_soa_finite(min_height) || !ymir_soa_finite(max_height) ||
+        min_height > max_height || !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) ||
+        friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    float height_range = max_height - min_height;
+    float extent_x = scale_x * (float)(count_x - 1);
+    float extent_z = scale_z * (float)(count_z - 1);
+    float scaled_min_y = scale_y * min_height;
+    float scaled_max_y = scale_y * max_height;
+    float scaled_range_y = scale_y * height_range;
+    if (!ymir_soa_finite(height_range) || !ymir_soa_finite(extent_x) || !ymir_soa_finite(extent_z) ||
+        !ymir_soa_finite(scaled_min_y) || !ymir_soa_finite(scaled_max_y) || !ymir_soa_finite(scaled_range_y) ||
+        fabsf(extent_x) >= 1e5f || fabsf(extent_z) >= 1e5f || fabsf(scaled_range_y) >= 1e5f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    int32_t height_count = count_x * count_z;
+    for (int32_t k = 0; k < height_count; ++k)
+    {
+        if (!ymir_soa_finite(heights[k]))
+        {
+            return YMIR_SOA_INVALID_ARGUMENT;
+        }
+    }
+    int32_t status = ymir_soa_check_static_slot(world, stable_id);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+
+    float* heights_copy = (float*)malloc((size_t)height_count * sizeof(float));
+    if (heights_copy == NULL)
+    {
+        return YMIR_SOA_OUT_OF_MEMORY;
+    }
+    memcpy(heights_copy, heights, (size_t)height_count * sizeof(float));
+
+    b3HeightFieldDef hf_def = {0};
+    hf_def.heights = heights_copy;
+    hf_def.materialIndices = NULL;
+    hf_def.scale = (b3Vec3){scale_x, scale_y, scale_z};
+    hf_def.countX = count_x;
+    hf_def.countZ = count_z;
+    hf_def.globalMinimumHeight = min_height;
+    hf_def.globalMaximumHeight = max_height;
+    hf_def.clockwiseWinding = false;
+    b3HeightFieldData* hf = b3CreateHeightField(&hf_def);
+    free(heights_copy);
+    if (hf == NULL)
+    {
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    int slot = ymir_soa_body_slot(world);
+    b3BodyDef body_def = b3DefaultBodyDef();
+    body_def.type = b3_staticBody;
+    body_def.position = (b3Vec3){origin_x, origin_y, origin_z};
+    body_def.enableSleep = false;
+    body_def.userData = (void*)((uintptr_t)slot + 1u);
+    b3BodyId body = b3CreateBody(world->world_id, &body_def);
+    if (B3_IS_NULL(body))
+    {
+        b3DestroyHeightField(hf);
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    b3ShapeDef shape_def = ymir_soa_static_shape_def(stable_id, friction, restitution, material_id);
+    b3ShapeId shape = b3CreateHeightFieldShape(body, &shape_def, hf);
+    if (B3_IS_NULL(shape))
+    {
+        b3DestroyBody(body);
+        b3DestroyHeightField(hf);
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    ymir_soa_commit_static_slot(
+        world, slot, body, YMIR_SOA_KIND_STATIC_HEIGHTFIELD, stable_id, material_id, hf, NULL, index);
+    return YMIR_SOA_OK;
+}
+
+// Creates a static triangle mesh body at `origin` with CCW outward-facing triangles.
+// `ymir_box3d_soa_world` owns the `b3MeshData*` for the slot's life and destroys it after the body on remove/destroy.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    const float* vertices_xyz, int32_t vertex_count, const int32_t* triangle_indices, int32_t triangle_count,
+    float friction, float restitution, uint64_t material_id, int32_t* index)
+{
+    if (world == NULL || vertices_xyz == NULL || triangle_indices == NULL || vertex_count < 3 || triangle_count <= 0 ||
+        vertex_count > 32 * 1024 * 1024 || triangle_count > 16 * 1024 * 1024 ||
+        !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
+        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    int32_t float_count = vertex_count * 3;
+    for (int32_t k = 0; k < float_count; ++k)
+    {
+        float v = vertices_xyz[k];
+        if (!ymir_soa_finite(v) || fabsf(v) >= 50000.0f)
+        {
+            return YMIR_SOA_INVALID_ARGUMENT;
+        }
+    }
+    int32_t index_count = triangle_count * 3;
+    for (int32_t k = 0; k < index_count; ++k)
+    {
+        if (triangle_indices[k] < 0 || triangle_indices[k] >= vertex_count)
+        {
+            return YMIR_SOA_INVALID_ARGUMENT;
+        }
+    }
+    int has_valid_triangle = 0;
+    for (int32_t t = 0; t < triangle_count; ++t)
+    {
+        int32_t i0 = triangle_indices[(size_t)t * 3 + 0];
+        int32_t i1 = triangle_indices[(size_t)t * 3 + 1];
+        int32_t i2 = triangle_indices[(size_t)t * 3 + 2];
+        if (i0 == i1 || i1 == i2 || i2 == i0)
+        {
+            continue;
+        }
+        const float* p0 = &vertices_xyz[(size_t)i0 * 3];
+        const float* p1 = &vertices_xyz[(size_t)i1 * 3];
+        const float* p2 = &vertices_xyz[(size_t)i2 * 3];
+        float e1x = p1[0] - p0[0];
+        float e1y = p1[1] - p0[1];
+        float e1z = p1[2] - p0[2];
+        float e2x = p2[0] - p0[0];
+        float e2y = p2[1] - p0[1];
+        float e2z = p2[2] - p0[2];
+        float cx = e1y * e2z - e1z * e2y;
+        float cy = e1z * e2x - e1x * e2z;
+        float cz = e1x * e2y - e1y * e2x;
+        float len_sq = cx * cx + cy * cy + cz * cz;
+        if (ymir_soa_finite(cx) && ymir_soa_finite(cy) && ymir_soa_finite(cz) &&
+            ymir_soa_finite(len_sq) && len_sq > 1e-10f)
+        {
+            has_valid_triangle = 1;
+            break;
+        }
+    }
+    if (!has_valid_triangle)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    int32_t status = ymir_soa_check_static_slot(world, stable_id);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+
+    b3Vec3* verts = (b3Vec3*)malloc((size_t)vertex_count * sizeof(b3Vec3));
+    int32_t* indices = (int32_t*)malloc((size_t)index_count * sizeof(int32_t));
+    if (verts == NULL || indices == NULL)
+    {
+        free(verts);
+        free(indices);
+        return YMIR_SOA_OUT_OF_MEMORY;
+    }
+    for (int32_t k = 0; k < vertex_count; ++k)
+    {
+        verts[k] = (b3Vec3){vertices_xyz[(size_t)k * 3 + 0], vertices_xyz[(size_t)k * 3 + 1], vertices_xyz[(size_t)k * 3 + 2]};
+    }
+    memcpy(indices, triangle_indices, (size_t)index_count * sizeof(int32_t));
+
+    b3MeshDef mesh_def = {0};
+    mesh_def.vertices = verts;
+    mesh_def.indices = indices;
+    mesh_def.vertexCount = vertex_count;
+    mesh_def.triangleCount = triangle_count;
+    mesh_def.identifyEdges = true;
+    b3MeshData* mesh = b3CreateMesh(&mesh_def, NULL, 0);
+    free(verts);
+    free(indices);
+    if (mesh == NULL)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+
+    int slot = ymir_soa_body_slot(world);
+    b3BodyDef body_def = b3DefaultBodyDef();
+    body_def.type = b3_staticBody;
+    body_def.position = (b3Vec3){origin_x, origin_y, origin_z};
+    body_def.enableSleep = false;
+    body_def.userData = (void*)((uintptr_t)slot + 1u);
+    b3BodyId body = b3CreateBody(world->world_id, &body_def);
+    if (B3_IS_NULL(body))
+    {
+        b3DestroyMesh(mesh);
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    b3ShapeDef shape_def = ymir_soa_static_shape_def(stable_id, friction, restitution, material_id);
+    b3ShapeId shape = b3CreateMeshShape(body, &shape_def, mesh, (b3Vec3){1.0f, 1.0f, 1.0f});
+    if (B3_IS_NULL(shape))
+    {
+        b3DestroyBody(body);
+        b3DestroyMesh(mesh);
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    ymir_soa_commit_static_slot(
+        world, slot, body, YMIR_SOA_KIND_STATIC_MESH, stable_id, material_id, NULL, mesh, index);
     return YMIR_SOA_OK;
 }
 
@@ -1268,6 +1573,16 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_remove_body(ymir_box3d_soa_world* w
     world->body_removed_pending[world->body_removed_pending_count++] = (ymir_box3d_soa_body_removed_fact){
         .lane = lane, .generation = generation, .stable_id = world->stable_id[lane], .wet_patches = patches, .wet_volume = volume};
     b3DestroyBody(world->bodies[lane]);
+    if (world->heightfields[lane] != NULL)
+    {
+        b3DestroyHeightField(world->heightfields[lane]);
+        world->heightfields[lane] = NULL;
+    }
+    if (world->meshes[lane] != NULL)
+    {
+        b3DestroyMesh(world->meshes[lane]);
+        world->meshes[lane] = NULL;
+    }
     world->bodies[lane] = (b3BodyId){0};
     world->kind[lane] = YMIR_SOA_KIND_REMOVED;
     world->stable_id[lane] = 0;
@@ -1533,10 +1848,10 @@ static void ymir_soa_gather_proxies(ymir_box3d_soa_world* world)
         b3Vec3 v = b3Body_GetLinearVelocity(body);
         b3Vec3 w = b3Body_GetAngularVelocity(body);
         memset(b, 0, sizeof(*b));
-        b->shape = kind == YMIR_SOA_KIND_SPHERE    ? YMIR_PROXY_SPHERE
-                   : kind == YMIR_SOA_KIND_CAPSULE ? YMIR_PROXY_CAPSULE
-                   : ymir_soa_is_anchor(kind)      ? YMIR_PROXY_NONE
-                                                   : YMIR_PROXY_BOX;
+        b->shape = kind == YMIR_SOA_KIND_SPHERE                                       ? YMIR_PROXY_SPHERE
+                   : kind == YMIR_SOA_KIND_CAPSULE                                    ? YMIR_PROXY_CAPSULE
+                   : (kind == YMIR_SOA_KIND_STATIC_BOX || kind == YMIR_SOA_KIND_BOX) ? YMIR_PROXY_BOX
+                                                                                      : YMIR_PROXY_NONE;
         for (int k = 0; k < 3; ++k)
         {
             b->size[k] = world->size[(size_t)k * (size_t)world->capacity + (size_t)i];
