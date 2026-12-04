@@ -7,8 +7,8 @@ Box3D decides every physical outcome; Ymir creates bodies, steps the world and e
 
 - Native (ABI 21): `ymir_box3d_soa_create(capacity, joint_capacity, gravity, fact_capacity, hit_threshold, particle_capacities*) /
   create_particles / destroy_particles / create_distances / create_bends / create_sensors / take_wet(n, sensors, volumes, taken) / attach(n, desc*) / set_pinned(n, handles, pinned) / remove / set_material / free_slots /
-  add_body / add_joint / step / get_view / get_facts / set_anchor_target / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; position,
-  rotation, velocity, size, density, friction, restitution, rolling resistance, material id, parent, limb). Capacities are fixed at creation,
+  add_body / add_static_heightfield / add_static_mesh / add_joint / step / get_view / get_facts / set_anchor_target / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; position,
+  rotation, velocity, size, density, friction, restitution, rolling resistance, material id, parent, limb). `add_static_heightfield` (kind 6) and `add_static_mesh` (kind 7) create static terrain/mesh bodies whose native `b3HeightFieldData` / `b3MeshData` allocations are owned per body slot and destroyed after `b3DestroyBody` / `b3DestroyWorld` on `remove_body` / `destroy` (particle proxies treat both as `YMIR_PROXY_NONE`). Capacities are fixed at creation,
   so lane pointers never move.
 - Body lanes (`ymir_box3d_soa_view`): `stable_id`, `kind`, `parent` and `limb` (set at creation, not read by
   Box3D: the limb tree for the consumer), `size_0`, `size_1`, `size_2` (read-only shape size set at creation,
