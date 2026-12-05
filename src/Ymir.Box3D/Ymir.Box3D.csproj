@@ -14,6 +14,8 @@
     <IsPackable>true</IsPackable>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <YmirNativeConfiguration Condition="'$(YmirNativeConfiguration)' == ''">$(Configuration)</YmirNativeConfiguration>
+    <OutputPath Condition="'$(YmirNativeConfiguration)' != '$(Configuration)'">bin\$(Configuration)-native-$(YmirNativeConfiguration)\</OutputPath>
+    <IntermediateOutputPath Condition="'$(YmirNativeConfiguration)' != '$(Configuration)'">obj\$(Configuration)-native-$(YmirNativeConfiguration)\</IntermediateOutputPath>
     <NativeSourceDir>$(MSBuildThisFileDirectory)..\..\native\Ymir.Box3D</NativeSourceDir>
     <NativeBuildDir>$(MSBuildThisFileDirectory)..\..\artifacts\box3d-native\production\$(YmirNativeConfiguration)</NativeBuildDir>
     <CMakeExe Condition="'$(CMakeExe)' == '' and '$(OS)' == 'Windows_NT' and Exists('C:\Program Files\CMake\bin\cmake.exe')">C:\Program Files\CMake\bin\cmake.exe</CMakeExe>
@@ -23,22 +25,22 @@
   <ItemGroup>
     <None Include="$(NativeBuildDir)\bin\$(YmirNativeConfiguration)\ymir_box3d.dll"
           Link="ymir_box3d.dll"
-          CopyToOutputDirectory="PreserveNewest"
-          CopyToPublishDirectory="PreserveNewest"
+          CopyToOutputDirectory="Always"
+          CopyToPublishDirectory="Always"
           Pack="true"
           PackagePath="runtimes/win-x64/native/ymir_box3d.dll"
           Condition="'$(OS)' == 'Windows_NT'" />
     <None Include="$(NativeBuildDir)\bin\$(YmirNativeConfiguration)\libymir_box3d.so"
           Link="libymir_box3d.so"
-          CopyToOutputDirectory="PreserveNewest"
-          CopyToPublishDirectory="PreserveNewest"
+          CopyToOutputDirectory="Always"
+          CopyToPublishDirectory="Always"
           Pack="true"
           PackagePath="runtimes/linux-x64/native/libymir_box3d.so"
           Condition="'$(OS)' != 'Windows_NT' and !$([MSBuild]::IsOSPlatform('OSX'))" />
     <None Include="$(NativeBuildDir)\bin\$(YmirNativeConfiguration)\libymir_box3d.dylib"
           Link="libymir_box3d.dylib"
-          CopyToOutputDirectory="PreserveNewest"
-          CopyToPublishDirectory="PreserveNewest"
+          CopyToOutputDirectory="Always"
+          CopyToPublishDirectory="Always"
           Pack="true"
           PackagePath="runtimes/osx-x64/native/libymir_box3d.dylib"
           Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
