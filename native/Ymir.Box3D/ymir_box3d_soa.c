@@ -96,7 +96,23 @@ enum
     YMIR_SOA_JOINT_REMOVED = 4 // a retired joint's lane (destroy_joint): never accepted by add_joint
 };
 
-#define YMIR_SOA_ABI_VERSION 21u
+#define YMIR_SOA_ABI_VERSION 22u
+
+enum
+{
+    YMIR_SOA_BODY_LOCK_ANGULAR_X          = 1u << 0,
+    YMIR_SOA_BODY_LOCK_ANGULAR_Y          = 1u << 1,
+    YMIR_SOA_BODY_LOCK_ANGULAR_Z          = 1u << 2,
+    YMIR_SOA_BODY_DISABLE_CONTACT_RECYCLE = 1u << 3,
+    YMIR_SOA_BODY_ALL_FLAGS               = 0x0Fu
+};
+
+enum
+{
+    YMIR_SOA_QUERY_STATIC  = 1u << 0,
+    YMIR_SOA_QUERY_DYNAMIC = 1u << 1,
+    YMIR_SOA_QUERY_ALL     = YMIR_SOA_QUERY_STATIC | YMIR_SOA_QUERY_DYNAMIC
+};
 
 // A body to create. `size` by kind: sphere {radius}, capsule {radius, half_length} (segment along
 // local Y), box and static box {half_x, half_y, half_z}. `parent` is the lane index of an earlier body
@@ -110,7 +126,7 @@ typedef struct ymir_box3d_soa_body_desc
     uint32_t kind;
     int32_t parent;
     int32_t limb;
-    uint32_t reserved;
+    uint32_t flags;
     float position[3];
     float rotation[4]; // x y z w, unit
     float velocity[3];
@@ -479,6 +495,20 @@ typedef struct ymir_box3d_soa_ray_hit
     uint32_t reserved;
 } ymir_box3d_soa_ray_hit;
 
+// The closest hit of a shape cast. `hit` is 0 for a miss and `started_solid` is 1 when an initial
+// overlap (fraction == 0) was encountered. `lane` and `stable_id` name the body and shape hit.
+typedef struct ymir_box3d_soa_shape_cast_hit
+{
+    int32_t hit;
+    int32_t started_solid;
+    int32_t lane;
+    int32_t pad;
+    uint64_t stable_id;
+    float point[3];
+    float normal[3];
+    float fraction;
+} ymir_box3d_soa_shape_cast_hit;
+
 #define YMIR_SOA_STATE_LANES 13
 #define YMIR_SOA_WRITE_LANES 6
 #define YMIR_SOA_CONTACT_IMPULSE_LANE (YMIR_SOA_STATE_LANES + YMIR_SOA_WRITE_LANES)
@@ -663,6 +693,11 @@ YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_joint_desc_size(void)
 YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_ray_hit_size(void)
 {
     return (uint32_t)sizeof(ymir_box3d_soa_ray_hit);
+}
+
+YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_shape_cast_hit_size(void)
+{
+    return (uint32_t)sizeof(ymir_box3d_soa_shape_cast_hit);
 }
 
 YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_touch_fact_size(void)
@@ -903,7 +938,8 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_free_body_slots(const ymir_box3d_so
 
 static int32_t ymir_soa_check_body(const ymir_box3d_soa_world* world, const ymir_box3d_soa_body_desc* d)
 {
-    if (d->kind > YMIR_SOA_KIND_ANCHOR || !ymir_soa_finite3(d->position) || !ymir_soa_finite3(d->velocity) ||
+    if (d->kind > YMIR_SOA_KIND_ANCHOR || (d->flags & ~YMIR_SOA_BODY_ALL_FLAGS) != 0u ||
+        !ymir_soa_finite3(d->position) || !ymir_soa_finite3(d->velocity) ||
         !ymir_soa_finite3(d->size) || !ymir_soa_finite(d->friction) || !ymir_soa_finite(d->restitution) ||
         !ymir_soa_finite(d->density) || !ymir_soa_finite(d->rolling_resistance) || d->friction < 0.0f ||
         d->restitution < 0.0f || d->rolling_resistance < 0.0f)
@@ -1048,6 +1084,10 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
     body_def.position = (b3Vec3){d->position[0], d->position[1], d->position[2]};
     body_def.rotation = (b3Quat){{d->rotation[0], d->rotation[1], d->rotation[2]}, d->rotation[3]};
     body_def.linearVelocity = (b3Vec3){d->velocity[0], d->velocity[1], d->velocity[2]};
+    body_def.motionLocks.angularX = (d->flags & YMIR_SOA_BODY_LOCK_ANGULAR_X) != 0u;
+    body_def.motionLocks.angularY = (d->flags & YMIR_SOA_BODY_LOCK_ANGULAR_Y) != 0u;
+    body_def.motionLocks.angularZ = (d->flags & YMIR_SOA_BODY_LOCK_ANGULAR_Z) != 0u;
+    body_def.enableContactRecycling = (d->flags & YMIR_SOA_BODY_DISABLE_CONTACT_RECYCLE) == 0u;
     body_def.enableSleep = false;
     body_def.userData = (void*)((uintptr_t)slot + 1u); // lane + 1: a shape resolves to its lane
     b3BodyId body = b3CreateBody(world->world_id, &body_def);
@@ -1958,12 +1998,28 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_step(ymir_box3d_soa_world* world, f
     }
     // An anchor moves only on a target: the one just applied has been reached, so it holds still until the
     // next target. Otherwise its velocity would run it on past the pose (and fling what it holds).
+    // Also scrub locked angular velocity axes on dynamic bodies: Box3D's scalar mesh/heightfield contact
+    // relax pass writes state->angularVelocity without masking b3_lockAngular* (unlike b3ScatterBodies).
     for (int i = 0; i < world->count; ++i)
     {
         if (ymir_soa_is_anchor(world->kind[i]))
         {
             b3Body_SetLinearVelocity(world->bodies[i], b3Vec3_zero);
             b3Body_SetAngularVelocity(world->bodies[i], b3Vec3_zero);
+        }
+        else if (ymir_soa_is_dynamic(world->kind[i]))
+        {
+            b3MotionLocks locks = b3Body_GetMotionLocks(world->bodies[i]);
+            if (locks.angularX || locks.angularY || locks.angularZ)
+            {
+                b3Vec3 w = b3Body_GetAngularVelocity(world->bodies[i]);
+                if ((locks.angularX && w.x != 0.0f) ||
+                    (locks.angularY && w.y != 0.0f) ||
+                    (locks.angularZ && w.z != 0.0f))
+                {
+                    b3Body_SetAngularVelocity(world->bodies[i], w);
+                }
+            }
         }
     }
     ymir_soa_collect_facts(world);
@@ -2064,6 +2120,207 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_cast_ray_closest(
     out->normal[1] = r.normal.y;
     out->normal[2] = r.normal.z;
     out->fraction = r.fraction;
+    return YMIR_SOA_OK;
+}
+
+typedef struct ymir_soa_shape_cast_ctx
+{
+    int32_t ignore_lane;
+    uint32_t query_mask;
+    float closest_fraction;
+    b3Pos closest_point;
+    b3Vec3 closest_normal;
+    b3ShapeId closest_shape;
+    int32_t closest_lane;
+    int32_t hit;
+    int32_t started_solid;
+} ymir_soa_shape_cast_ctx;
+
+static float ymir_soa_shape_cast_callback(
+    b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fraction, uint64_t userMaterialId,
+    int triangleIndex, int childIndex, void* context)
+{
+    (void)userMaterialId;
+    (void)triangleIndex;
+    (void)childIndex;
+    ymir_soa_shape_cast_ctx* ctx = (ymir_soa_shape_cast_ctx*)context;
+    int32_t hit_lane = ymir_soa_shape_lane(shapeId);
+    if (hit_lane == ctx->ignore_lane)
+    {
+        return -1.0f;
+    }
+    b3BodyType bt = b3Body_GetType(b3Shape_GetBody(shapeId));
+    if (bt == b3_staticBody)
+    {
+        if ((ctx->query_mask & YMIR_SOA_QUERY_STATIC) == 0u)
+        {
+            return -1.0f;
+        }
+    }
+    else
+    {
+        if ((ctx->query_mask & YMIR_SOA_QUERY_DYNAMIC) == 0u)
+        {
+            return -1.0f;
+        }
+    }
+    if (fraction == 0.0f)
+    {
+        ctx->started_solid = 1;
+        return -1.0f;
+    }
+    if (!ctx->hit || fraction < ctx->closest_fraction)
+    {
+        ctx->closest_fraction = fraction;
+        ctx->closest_point = point;
+        ctx->closest_normal = normal;
+        ctx->closest_shape = shapeId;
+        ctx->closest_lane = hit_lane;
+        ctx->hit = 1;
+    }
+    return ctx->closest_fraction;
+}
+
+// Sweeps a vertical capsule (or sphere when half_length == 0) along origin + t * translation, t in [0, 1].
+// Ignores `ignore_lane`, filters static vs dynamic/kinematic via `query_mask`, and reports initial overlap in `started_solid`.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_cast_capsule_closest(
+    const ymir_box3d_soa_world* world,
+    const float* origin,
+    float radius,
+    float half_length,
+    const float* translation,
+    int32_t ignore_lane,
+    uint32_t query_mask,
+    ymir_box3d_soa_shape_cast_hit* out)
+{
+    if (world == NULL || origin == NULL || translation == NULL || out == NULL ||
+        !ymir_soa_finite3(origin) || !ymir_soa_finite3(translation) ||
+        !ymir_soa_finite(radius) || radius <= 0.0f ||
+        !ymir_soa_finite(half_length) || half_length < 0.0f ||
+        query_mask == 0u || (query_mask & ~YMIR_SOA_QUERY_ALL) != 0u ||
+        translation[0] * translation[0] + translation[1] * translation[1] + translation[2] * translation[2] <= 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    memset(out, 0, sizeof(*out));
+    b3Vec3 pts[2] = {{0.0f, -half_length, 0.0f}, {0.0f, half_length, 0.0f}};
+    b3ShapeProxy proxy = {pts, half_length > 1e-6f ? 2 : 1, radius};
+    ymir_soa_shape_cast_ctx ctx = {
+        .ignore_lane = ignore_lane,
+        .query_mask = query_mask,
+        .closest_fraction = 1.0f,
+        .closest_shape = b3_nullShapeId,
+        .closest_lane = -1,
+        .hit = 0,
+        .started_solid = 0,
+    };
+    b3World_CastShape(
+        world->world_id,
+        (b3Pos){origin[0], origin[1], origin[2]},
+        &proxy,
+        (b3Vec3){translation[0], translation[1], translation[2]},
+        b3DefaultQueryFilter(),
+        ymir_soa_shape_cast_callback,
+        &ctx);
+    out->started_solid = ctx.started_solid;
+    if (!ctx.hit)
+    {
+        return YMIR_SOA_OK;
+    }
+    out->hit = 1;
+    out->lane = ctx.closest_lane;
+    out->stable_id = (uint64_t)(uintptr_t)b3Shape_GetUserData(ctx.closest_shape);
+    out->point[0] = (float)ctx.closest_point.x;
+    out->point[1] = (float)ctx.closest_point.y;
+    out->point[2] = (float)ctx.closest_point.z;
+    out->normal[0] = ctx.closest_normal.x;
+    out->normal[1] = ctx.closest_normal.y;
+    out->normal[2] = ctx.closest_normal.z;
+    out->fraction = ctx.closest_fraction;
+    return YMIR_SOA_OK;
+}
+
+enum
+{
+    YMIR_SOA_MOTION_POS     = 1u << 0,
+    YMIR_SOA_MOTION_ROT     = 1u << 1,
+    YMIR_SOA_MOTION_LIN_VEL = 1u << 2,
+    YMIR_SOA_MOTION_ANG_VEL = 1u << 3,
+    YMIR_SOA_MOTION_ALL     = 0x0Fu
+};
+
+// Atomically updates a live dynamic body's transform and/or velocities and refreshes its SoA lanes.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_set_body_motion(
+    ymir_box3d_soa_world* world,
+    int32_t lane,
+    uint32_t generation,
+    uint32_t mask,
+    const float* position,
+    const float* rotation,
+    const float* lin_vel,
+    const float* ang_vel)
+{
+    if (world == NULL || lane < 0 || lane >= world->count ||
+        world->body_generation[lane] != generation ||
+        world->kind[lane] == YMIR_SOA_KIND_REMOVED ||
+        !ymir_soa_is_dynamic(world->kind[lane]) ||
+        (mask & ~YMIR_SOA_MOTION_ALL) != 0u)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    if ((mask & YMIR_SOA_MOTION_POS) != 0u && (position == NULL || !ymir_soa_finite3(position)))
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    if ((mask & YMIR_SOA_MOTION_ROT) != 0u)
+    {
+        if (rotation == NULL)
+        {
+            return YMIR_SOA_INVALID_ARGUMENT;
+        }
+        float q2 = 0.0f;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!ymir_soa_finite(rotation[i]))
+            {
+                return YMIR_SOA_INVALID_ARGUMENT;
+            }
+            q2 += rotation[i] * rotation[i];
+        }
+        if (fabsf(q2 - 1.0f) > 1e-3f)
+        {
+            return YMIR_SOA_INVALID_ARGUMENT;
+        }
+    }
+    if ((mask & YMIR_SOA_MOTION_LIN_VEL) != 0u && (lin_vel == NULL || !ymir_soa_finite3(lin_vel)))
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    if ((mask & YMIR_SOA_MOTION_ANG_VEL) != 0u && (ang_vel == NULL || !ymir_soa_finite3(ang_vel)))
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+
+    b3BodyId body = world->bodies[lane];
+    if ((mask & (YMIR_SOA_MOTION_POS | YMIR_SOA_MOTION_ROT)) != 0u)
+    {
+        b3Pos pos = (mask & YMIR_SOA_MOTION_POS) != 0u
+                        ? (b3Pos){position[0], position[1], position[2]}
+                        : b3Body_GetPosition(body);
+        b3Quat rot = (mask & YMIR_SOA_MOTION_ROT) != 0u
+                        ? (b3Quat){{rotation[0], rotation[1], rotation[2]}, rotation[3]}
+                        : b3Body_GetRotation(body);
+        b3Body_SetTransform(body, pos, rot);
+    }
+    if ((mask & YMIR_SOA_MOTION_LIN_VEL) != 0u)
+    {
+        b3Body_SetLinearVelocity(body, (b3Vec3){lin_vel[0], lin_vel[1], lin_vel[2]});
+    }
+    if ((mask & YMIR_SOA_MOTION_ANG_VEL) != 0u)
+    {
+        b3Body_SetAngularVelocity(body, (b3Vec3){ang_vel[0], ang_vel[1], ang_vel[2]});
+    }
+    ymir_soa_refresh(world, lane);
     return YMIR_SOA_OK;
 }
 

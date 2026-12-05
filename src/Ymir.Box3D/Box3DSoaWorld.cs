@@ -32,6 +32,24 @@ public enum Box3DSoaJointKind : uint
     Removed = 4
 }
 
+[Flags]
+public enum Box3DSoaBodyFlags : uint
+{
+    None = 0,
+    LockAngularX = 1u << 0,
+    LockAngularY = 1u << 1,
+    LockAngularZ = 1u << 2,
+    DisableContactRecycling = 1u << 3
+}
+
+[Flags]
+public enum Box3DSoaQueryMask : uint
+{
+    Static = 1u << 0,
+    Dynamic = 1u << 1,
+    All = Static | Dynamic
+}
+
 /// <summary>Native layout of <c>ymir_box3d_soa_body_desc</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct Box3DSoaBodyDesc
@@ -40,7 +58,7 @@ internal struct Box3DSoaBodyDesc
     public uint Kind;
     public int Parent;
     public int Limb;
-    public uint Reserved;
+    public uint Flags;
     public float PositionX, PositionY, PositionZ;
     public float RotationX, RotationY, RotationZ, RotationW;
     public float VelocityX, VelocityY, VelocityZ;
@@ -75,6 +93,20 @@ internal struct Box3DSoaRayHitNative
     public float NormalX, NormalY, NormalZ;
     public float Fraction;
     public uint Reserved;
+}
+
+/// <summary>Native layout of <c>ymir_box3d_soa_shape_cast_hit</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct Box3DSoaShapeCastHitNative
+{
+    public int Hit;
+    public int StartedSolid;
+    public int Lane;
+    public int Pad;
+    public ulong StableId;
+    public float PointX, PointY, PointZ;
+    public float NormalX, NormalY, NormalZ;
+    public float Fraction;
 }
 
 /// <summary>
@@ -259,6 +291,11 @@ public readonly record struct Box3DSoaBodyHandle(int Lane, uint Generation)
 /// <summary>The closest hit of a ray. <see cref="Hit"/> false is a miss and every other field is then default.</summary>
 public readonly record struct Box3DSoaRayHit(
     bool Hit, int Lane, ulong StableId, (float X, float Y, float Z) Point, (float X, float Y, float Z) Normal, float Fraction);
+
+/// <summary>The closest hit of a shape cast. <see cref="StartedSolid"/> is true when an initial overlap was encountered.</summary>
+public readonly record struct Box3DSoaShapeCastHit(
+    bool Hit, bool StartedSolid, int Lane, ulong StableId,
+    (float X, float Y, float Z) Point, (float X, float Y, float Z) Normal, float Fraction);
 
 /// <summary>Native layout of <c>ymir_box3d_soa_view</c>: counts, then one pointer per lane.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -595,6 +632,10 @@ internal static unsafe partial class Box3DSoaNative
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial uint ymir_box3d_soa_get_shape_cast_hit_size();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial uint ymir_box3d_soa_get_hit_fact_size();
 
     [LibraryImport(Library)]
@@ -670,6 +711,18 @@ internal static unsafe partial class Box3DSoaNative
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int ymir_box3d_soa_cast_ray_closest(nint world, float* origin, float* translation, out Box3DSoaRayHitNative hit);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_cast_capsule_closest(
+        nint world, float* origin, float radius, float halfLength, float* translation,
+        int ignoreLane, uint queryMask, out Box3DSoaShapeCastHitNative hit);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_set_body_motion(
+        nint world, int lane, uint generation, uint mask,
+        float* position, float* rotation, float* linVel, float* angVel);
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -998,7 +1051,7 @@ public readonly unsafe struct Box3DSoaView
 /// </summary>
 public sealed class Box3DSoaWorld : IDisposable
 {
-    private const uint ExpectedAbi = 21;
+    private const uint ExpectedAbi = 22;
     private static int s_abiVerified;
     private nint _handle;
 
@@ -1035,6 +1088,7 @@ public sealed class Box3DSoaWorld : IDisposable
             Box3DSoaNative.ymir_box3d_soa_get_touch_fact_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaTouch>() ||
             Box3DSoaNative.ymir_box3d_soa_get_hit_fact_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaHit>() ||
             Box3DSoaNative.ymir_box3d_soa_get_ray_hit_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaRayHitNative>() ||
+            Box3DSoaNative.ymir_box3d_soa_get_shape_cast_hit_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaShapeCastHitNative>() ||
             Size(0) != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaParticleDesc>() ||
             Size(1) != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaDistanceDesc>() ||
             Size(2) != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaBendDesc>() ||
@@ -1161,9 +1215,10 @@ public sealed class Box3DSoaWorld : IDisposable
     public Box3DSoaBodyHandle AddCapsule(
         ulong stableId, (float X, float Y, float Z) position, float radius, float halfLength, float density,
         (float X, float Y, float Z, float W) rotation = default, float friction = 0.6f, float restitution = 0f,
-        int parent = -1, int limb = 0, float rollingResistance = 0f, ulong materialId = 0) =>
+        int parent = -1, int limb = 0, float rollingResistance = 0f, ulong materialId = 0,
+        Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None) =>
         AddBody(Describe(Box3DSoaKind.Capsule, stableId, position, rotation, (radius, halfLength, 0f), density,
-            default, friction, restitution, parent, limb, rollingResistance, materialId));
+            default, friction, restitution, parent, limb, rollingResistance, materialId, flags));
 
     /// <summary>Adds a dynamic box with the given half extents; rotation as for <see cref="AddCapsule"/>.</summary>
     public Box3DSoaBodyHandle AddBox(
@@ -1329,6 +1384,89 @@ public sealed class Box3DSoaWorld : IDisposable
         var t = stackalloc float[] { translation.X, translation.Y, translation.Z };
         Check(Box3DSoaNative.ymir_box3d_soa_cast_ray_closest(_handle, o, t, out var h));
         return new Box3DSoaRayHit(h.Hit != 0, h.Lane, h.StableId, (h.PointX, h.PointY, h.PointZ), (h.NormalX, h.NormalY, h.NormalZ), h.Fraction);
+    }
+
+    /// <summary>
+    /// Sweeps a vertical capsule (along local Y, centred at <paramref name="origin"/> with <paramref name="radius"/>
+    /// and <paramref name="halfLength"/>; <c>halfLength == 0</c> sweeps a sphere) along <paramref name="translation"/>,
+    /// returning the closest hit matching <paramref name="mask"/> while ignoring <paramref name="ignoreLane"/>.
+    /// Initial overlaps (<c>fraction == 0</c>) set <see cref="Box3DSoaShapeCastHit.StartedSolid"/> and continue
+    /// searching for the closest non-zero hit.
+    /// </summary>
+    public unsafe Box3DSoaShapeCastHit CastCapsuleClosest(
+        (float X, float Y, float Z) origin,
+        float radius,
+        float halfLength,
+        (float X, float Y, float Z) translation,
+        int ignoreLane = -1,
+        Box3DSoaQueryMask mask = Box3DSoaQueryMask.All)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        var o = stackalloc float[] { origin.X, origin.Y, origin.Z };
+        var t = stackalloc float[] { translation.X, translation.Y, translation.Z };
+        Check(Box3DSoaNative.ymir_box3d_soa_cast_capsule_closest(_handle, o, radius, halfLength, t, ignoreLane, (uint)mask, out var h));
+        return new Box3DSoaShapeCastHit(
+            h.Hit != 0,
+            h.StartedSolid != 0,
+            h.Lane,
+            h.StableId,
+            (h.PointX, h.PointY, h.PointZ),
+            (h.NormalX, h.NormalY, h.NormalZ),
+            h.Fraction);
+    }
+
+    /// <summary>
+    /// Atomically updates a live dynamic body's transform and/or velocities and refreshes its SoA view lanes.
+    /// Refuses stale handles, non-dynamic bodies, non-finite inputs, or non-unit rotations.
+    /// </summary>
+    public unsafe void SetBodyMotion(
+        Box3DSoaBodyHandle body,
+        (float X, float Y, float Z)? position = null,
+        (float X, float Y, float Z, float W)? rotation = null,
+        (float X, float Y, float Z)? linearVelocity = null,
+        (float X, float Y, float Z)? angularVelocity = null)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        uint mask = 0;
+        var posBuf = stackalloc float[3];
+        var rotBuf = stackalloc float[4];
+        var linBuf = stackalloc float[3];
+        var angBuf = stackalloc float[3];
+        float* pPos = null, pRot = null, pLin = null, pAng = null;
+        if (position.HasValue)
+        {
+            mask |= 1u << 0;
+            posBuf[0] = position.Value.X;
+            posBuf[1] = position.Value.Y;
+            posBuf[2] = position.Value.Z;
+            pPos = posBuf;
+        }
+        if (rotation.HasValue)
+        {
+            mask |= 1u << 1;
+            rotBuf[0] = rotation.Value.X;
+            rotBuf[1] = rotation.Value.Y;
+            rotBuf[2] = rotation.Value.Z;
+            rotBuf[3] = rotation.Value.W;
+            pRot = rotBuf;
+        }
+        if (linearVelocity.HasValue)
+        {
+            mask |= 1u << 2;
+            linBuf[0] = linearVelocity.Value.X;
+            linBuf[1] = linearVelocity.Value.Y;
+            linBuf[2] = linearVelocity.Value.Z;
+            pLin = linBuf;
+        }
+        if (angularVelocity.HasValue)
+        {
+            mask |= 1u << 3;
+            angBuf[0] = angularVelocity.Value.X;
+            angBuf[1] = angularVelocity.Value.Y;
+            angBuf[2] = angularVelocity.Value.Z;
+            pAng = angBuf;
+        }
+        Check(Box3DSoaNative.ymir_box3d_soa_set_body_motion(_handle, body.Lane, body.Generation, mask, pPos, pRot, pLin, pAng));
     }
 
     /// <summary>
@@ -1571,12 +1709,13 @@ public sealed class Box3DSoaWorld : IDisposable
     private static Box3DSoaBodyDesc Describe(
         Box3DSoaKind kind, ulong stableId, (float X, float Y, float Z) position,
         (float X, float Y, float Z, float W) rotation, (float, float, float) size, float density,
-        (float X, float Y, float Z) velocity, float friction, float restitution, int parent, int limb, float rollingResistance = 0f, ulong materialId = 0)
+        (float X, float Y, float Z) velocity, float friction, float restitution, int parent, int limb,
+        float rollingResistance = 0f, ulong materialId = 0, Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None)
     {
         if (rotation == default) rotation = (0f, 0f, 0f, 1f);
         return new Box3DSoaBodyDesc
         {
-            StableId = stableId, Kind = (uint)kind, Parent = parent, Limb = limb,
+            StableId = stableId, Kind = (uint)kind, Parent = parent, Limb = limb, Flags = (uint)flags,
             PositionX = position.X, PositionY = position.Y, PositionZ = position.Z,
             RotationX = rotation.X, RotationY = rotation.Y, RotationZ = rotation.Z, RotationW = rotation.W,
             VelocityX = velocity.X, VelocityY = velocity.Y, VelocityZ = velocity.Z,

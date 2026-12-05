@@ -1,13 +1,13 @@
 # Headless SoA world
 
 A headless 3D Box3D world with a structure-of-arrays state view, for Lodur and Bad Day Simulator.
-Box3D decides every physical outcome; Ymir creates bodies, steps the world and exposes state (`ymir_box3d_soa.c`, ABI 21).
+Box3D decides every physical outcome; Ymir creates bodies, steps the world and exposes state (`ymir_box3d_soa.c`, ABI 22).
 
 ## Contract
 
-- Native (ABI 21): `ymir_box3d_soa_create(capacity, joint_capacity, gravity, fact_capacity, hit_threshold, particle_capacities*) /
+- Native (ABI 22): `ymir_box3d_soa_create(capacity, joint_capacity, gravity, fact_capacity, hit_threshold, particle_capacities*) /
   create_particles / destroy_particles / create_distances / create_bends / create_sensors / take_wet(n, sensors, volumes, taken) / attach(n, desc*) / set_pinned(n, handles, pinned) / remove / set_material / free_slots /
-  add_body / add_static_heightfield / add_static_mesh / add_joint / step / get_view / get_facts / set_anchor_target / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; position,
+  add_body / add_static_heightfield / add_static_mesh / add_joint / step / get_view / get_facts / set_anchor_target / set_body_motion / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / cast_capsule_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; flags for angular locks and disabling contact recycling; position,
   rotation, velocity, size, density, friction, restitution, rolling resistance, material id, parent, limb). `add_static_heightfield` (kind 6) and `add_static_mesh` (kind 7) create static terrain/mesh bodies whose native `b3HeightFieldData` / `b3MeshData` allocations are owned per body slot and destroyed after `b3DestroyBody` / `b3DestroyWorld` on `remove_body` / `destroy` (particle proxies treat both as `YMIR_PROXY_NONE`). Capacities are fixed at creation,
   so lane pointers never move.
 - Body lanes (`ymir_box3d_soa_view`): `stable_id`, `kind`, `parent` and `limb` (set at creation, not read by
@@ -103,8 +103,13 @@ Box3D decides every physical outcome; Ymir creates bodies, steps the world and e
     fraction}: Box3D's closest hit along origin + t * translation, t in [0, 1], default filter; a miss is success with
     `hit` 0 and every field 0; a non-finite or zero translation is refused. Anchors are never hit. A ray that starts
     inside a shape skips that shape (Box3D's behaviour, it ignores initial overlap) and reports what lies beyond.
-  - Managed: `AddAnchor`, `SetAnchorTarget`, `AddMotorJoint`, `DestroyJoint`, `FreeJointSlots`, `FreeBodySlots`, `ApplyImpulse`, `CastRayClosest` (returns
-    `Box3DSoaRayHit`) on `Box3DSoaWorld`; refusals throw `InvalidOperationException`.
+  - `cast_capsule_closest(origin, radius, half_length, translation, ignore_lane, query_mask)` sweeps a vertical capsule
+    (or sphere when `half_length == 0`) along origin + t * translation via `b3World_CastShape`, skipping `ignore_lane` and
+    filtering static vs dynamic/kinematic bodies by `query_mask`; `started_solid` records initial overlap (`fraction == 0`).
+  - `set_body_motion(lane, generation, mask, position, rotation, lin_vel, ang_vel)` atomically updates a live dynamic
+    body's transform and/or velocities via `b3Body_SetTransform` / `SetLinearVelocity` / `SetAngularVelocity` and refreshes its SoA lanes.
+  - Managed: `AddAnchor`, `SetAnchorTarget`, `SetBodyMotion`, `AddMotorJoint`, `DestroyJoint`, `FreeJointSlots`, `FreeBodySlots`, `ApplyImpulse`, `CastRayClosest` (returns
+    `Box3DSoaRayHit`), `CastCapsuleClosest` (returns `Box3DSoaShapeCastHit`), `Box3DSoaBodyFlags`, `Box3DSoaQueryMask` on `Box3DSoaWorld`; refusals throw `InvalidOperationException`.
 - State lanes change only inside `step`. Between steps a caller may read any state lane in place.
 - Managed (`src/Ymir.Box3D/Box3DSoaWorld.cs`, public: `Box3DSoaWorld`, `Box3DSoaView`, `Box3DSoaFacts`, `Box3DSoaKind`, `Box3DSoaJointKind`; the native structs and the view constructor stay internal): `Box3DSoaView` exposes each lane as a span over
   native memory (`ReadOnlySpan` for state, `Span` for write lanes). Spans are invalid after `Dispose`.
