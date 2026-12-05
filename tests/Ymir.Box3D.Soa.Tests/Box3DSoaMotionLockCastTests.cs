@@ -229,11 +229,101 @@ public sealed class Box3DSoaMotionLockCastTests
         Assert.Equal(rotYBeforePartial, view.RotationY[cap], 1e-5f);
         Assert.InRange(view.VelocityX[cap], 4.9f, 5.1f);
 
-        // Refuses static bodies, stale handles, non-unit rotations, non-finite vectors, and invalid body flags.
+        // Refuses static bodies, stale handles, non-unit rotations, non-finite vectors, tilted upright locks, and invalid body flags.
         Assert.Throws<InvalidOperationException>(() => world.SetBodyMotion(floor, position: (0f, 0f, 0f)));
         Assert.Throws<InvalidOperationException>(() => world.SetBodyMotion(new Box3DSoaBodyHandle(cap.Lane, cap.Generation + 1), position: (0f, 0f, 0f)));
         Assert.Throws<InvalidOperationException>(() => world.SetBodyMotion(cap, rotation: (0f, 0f, 0f, 0f)));
         Assert.Throws<InvalidOperationException>(() => world.SetBodyMotion(cap, linearVelocity: (float.NaN, 0f, 0f)));
         Assert.Throws<InvalidOperationException>(() => world.AddCapsule(99, (0f, 2f, 0f), 0.4f, 0.8f, 1f, flags: (Box3DSoaBodyFlags)0x80u));
+
+        // LockAngularX | LockAngularZ rejects non-upright pitch/roll (|q.x| > 1e-3 or |q.z| > 1e-3) in both AddCapsule and SetBodyMotion.
+        var tiltedQ = Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.05f);
+        Assert.Throws<InvalidOperationException>(() => world.AddCapsule(
+            100, (0f, 2f, 0f), 0.4f, 0.8f, 1f,
+            rotation: (tiltedQ.X, tiltedQ.Y, tiltedQ.Z, tiltedQ.W),
+            flags: Box3DSoaBodyFlags.LockAngularX | Box3DSoaBodyFlags.LockAngularZ));
+        Assert.Throws<InvalidOperationException>(() => world.SetBodyMotion(
+            cap, rotation: (tiltedQ.X, tiltedQ.Y, tiltedQ.Z, tiltedQ.W)));
+    }
+
+    [Fact]
+    public void Slightly_drifted_unit_quaternions_are_normalized_before_Box3D_in_AddCapsule_SetBodyMotion_and_SetAnchorTarget()
+    {
+        using var world = new Box3DSoaWorld(capacity: 4, gravityY: 0f);
+        var driftedIdentity = (0f, 0f, 0f, 0.9996f); // |q|^2 = 0.99920016 (within 1e-3 tolerance, outside Box3D's 2.384e-6f assert)
+
+        var cap = world.AddCapsule(1, (0f, 2f, 0f), 0.4f, 0.8f, 1f, rotation: driftedIdentity,
+            flags: Box3DSoaBodyFlags.LockAngularX | Box3DSoaBodyFlags.LockAngularZ);
+        var anchor = world.AddAnchor(2, (2f, 2f, 0f), rotation: driftedIdentity);
+
+        var view = world.View;
+        Assert.Equal(1f, view.RotationW[cap], 1e-6f);
+        Assert.Equal(1f, view.RotationW[anchor], 1e-6f);
+
+        world.SetBodyMotion(cap, rotation: driftedIdentity);
+        Assert.Equal(1f, view.RotationW[cap], 1e-6f);
+
+        world.SetAnchorTarget(anchor, (2.5f, 2f, 0f), driftedIdentity, Dt);
+        world.Step(Dt);
+        Assert.Equal(2.5f, view.PositionX[anchor], 1e-4f);
+        Assert.Equal(1f, view.RotationW[anchor], 1e-6f);
+    }
+
+    [Fact]
+    public void Offcenter_ApplyImpulse_and_write_lane_torques_respect_angular_locks_with_zero_phantom_velocity()
+    {
+        // 1. Off-center ApplyImpulse immediately scrubs locked angular velocity axes BEFORE Step().
+        using (var world = new Box3DSoaWorld(capacity: 2, gravityY: 0f))
+        {
+            var cap = world.AddCapsule(
+                1, (0f, 2f, 0f), radius: 0.5f, halfLength: 1.0f, density: 1f,
+                flags: Box3DSoaBodyFlags.LockAngularX | Box3DSoaBodyFlags.LockAngularZ);
+            var view = world.View;
+
+            world.ApplyImpulse(cap, (15f, 0f, -10f), (0.3f, 0.6f, 0.25f));
+            Assert.Equal(0f, view.AngularVelocityX[cap], 1e-6f);
+            Assert.Equal(0f, view.AngularVelocityZ[cap], 1e-6f);
+            Assert.True(MathF.Abs(view.AngularVelocityY[cap]) > 0.1f);
+            Assert.True(view.VelocityX[cap] > 1.0f);
+        }
+
+        // 2. Write-lane TorqueX/TorqueZ = 5000 on a 45-deg ramp produces zero phantom velocity vs Torque = 0.
+        static (float Vx, float Vy, float Vz) RunRamp(float torqueX, float torqueZ)
+        {
+            using var w = new Box3DSoaWorld(capacity: 4, gravityY: -G);
+            var rampVertices = new Vector3[]
+            {
+                new(0f, 0f, -4f), new(6f, 0f, -4f), new(6f, 6f, -4f),
+                new(0f, 0f,  4f), new(6f, 0f,  4f), new(6f, 6f,  4f),
+            };
+            var rampIndices = new[]
+            {
+                0, 5, 3, 0, 2, 5,
+                1, 4, 2, 2, 4, 5,
+                0, 1, 2,
+                3, 5, 4,
+                0, 3, 1, 1, 3, 4,
+            };
+            w.AddStaticMesh(1, (0f, 0f, 0f), rampVertices, rampIndices, friction: 0f);
+            var cap = w.AddCapsule(
+                2, (2.5f, 4.1f, 0f), radius: 0.5f, halfLength: 1.0f, density: 1f, friction: 0f,
+                flags: Box3DSoaBodyFlags.LockAngularX | Box3DSoaBodyFlags.LockAngularZ);
+            var v = w.View;
+            for (var i = 0; i < 60; i++)
+            {
+                v.TorqueX[cap] = torqueX;
+                v.TorqueZ[cap] = torqueZ;
+                w.Step(Dt);
+                Assert.Equal(0f, v.AngularVelocityX[cap], 1e-6f);
+                Assert.Equal(0f, v.AngularVelocityZ[cap], 1e-6f);
+            }
+            return (v.VelocityX[cap], v.VelocityY[cap], v.VelocityZ[cap]);
+        }
+
+        var baseline = RunRamp(0f, 0f);
+        var torqued = RunRamp(5000f, -5000f);
+        Assert.Equal(baseline.Vx, torqued.Vx, 1e-6f);
+        Assert.Equal(baseline.Vy, torqued.Vy, 1e-6f);
+        Assert.Equal(baseline.Vz, torqued.Vz, 1e-6f);
     }
 }

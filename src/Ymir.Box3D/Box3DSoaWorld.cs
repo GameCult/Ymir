@@ -1391,7 +1391,12 @@ public sealed class Box3DSoaWorld : IDisposable
     /// and <paramref name="halfLength"/>; <c>halfLength == 0</c> sweeps a sphere) along <paramref name="translation"/>,
     /// returning the closest hit matching <paramref name="mask"/> while ignoring <paramref name="ignoreLane"/>.
     /// Initial overlaps (<c>fraction == 0</c>) set <see cref="Box3DSoaShapeCastHit.StartedSolid"/> and continue
-    /// searching for the closest non-zero hit.
+    /// searching for the closest non-zero hit across distinct bodies. Note: Box3D's <c>b3ShapeCastMesh</c> and
+    /// <c>b3ShapeCastHeightField</c> abort downstream triangles within the same <see cref="Box3DSoaKind.StaticMesh"/>
+    /// or <see cref="Box3DSoaKind.StaticHeightField"/> upon initial <c>fraction == 0</c> overlap
+    /// (<c>StartedSolid == true, Hit == false</c>), so character controllers casting from near resting ground
+    /// contact (<c>B3_LINEAR_SLOP = 5 mm</c>) must apply a small upward skin lift (<c>&gt;= 0.02-0.04 m</c>)
+    /// away from the resting surface before horizontal step sweeps.
     /// </summary>
     public unsafe Box3DSoaShapeCastHit CastCapsuleClosest(
         (float X, float Y, float Z) origin,

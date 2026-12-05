@@ -105,7 +105,11 @@ Box3D decides every physical outcome; Ymir creates bodies, steps the world and e
     inside a shape skips that shape (Box3D's behaviour, it ignores initial overlap) and reports what lies beyond.
   - `cast_capsule_closest(origin, radius, half_length, translation, ignore_lane, query_mask)` sweeps a vertical capsule
     (or sphere when `half_length == 0`) along origin + t * translation via `b3World_CastShape`, skipping `ignore_lane` and
-    filtering static vs dynamic/kinematic bodies by `query_mask`; `started_solid` records initial overlap (`fraction == 0`).
+    filtering static vs dynamic/kinematic bodies by `query_mask`; `started_solid` records initial overlap (`fraction == 0`)
+    while continuing to search distinct shapes. Because Box3D's `b3ShapeCastMesh` / `b3ShapeCastHeightField` aborts
+    downstream triangles within the *same* `StaticMesh` or `StaticHeightField` on initial `fraction == 0` overlap
+    (`StartedSolid = true, Hit = false`), character controllers casting near resting ground contact (`B3_LINEAR_SLOP = 5 mm`)
+    must apply a small upward skin lift (`>= 0.02-0.04 m`) away from the resting surface before horizontal step sweeps.
   - `set_body_motion(lane, generation, mask, position, rotation, lin_vel, ang_vel)` atomically updates a live dynamic
     body's transform and/or velocities via `b3Body_SetTransform` / `SetLinearVelocity` / `SetAngularVelocity` and refreshes its SoA lanes.
   - Managed: `AddAnchor`, `SetAnchorTarget`, `SetBodyMotion`, `AddMotorJoint`, `DestroyJoint`, `FreeJointSlots`, `FreeBodySlots`, `ApplyImpulse`, `CastRayClosest` (returns

@@ -601,6 +601,68 @@ static int ymir_soa_finite3(const float* v)
     return ymir_soa_finite(v[0]) && ymir_soa_finite(v[1]) && ymir_soa_finite(v[2]);
 }
 
+static int ymir_soa_parse_unit_quat(const float* q, b3Quat* out)
+{
+    if (q == NULL)
+    {
+        return 0;
+    }
+    float q2 = 0.0f;
+    for (int i = 0; i < 4; ++i)
+    {
+        if (!ymir_soa_finite(q[i]))
+        {
+            return 0;
+        }
+        q2 += q[i] * q[i];
+    }
+    if (fabsf(q2 - 1.0f) > 1e-3f)
+    {
+        return 0;
+    }
+    float inv_len = 1.0f / sqrtf(q2);
+    *out = (b3Quat){{q[0] * inv_len, q[1] * inv_len, q[2] * inv_len}, q[3] * inv_len};
+    return 1;
+}
+
+static int ymir_soa_validate_locked_quat(b3Quat* q, int lock_xz)
+{
+    if (!lock_xz)
+    {
+        return 1;
+    }
+    if (fabsf(q->v.x) > 1e-3f || fabsf(q->v.z) > 1e-3f)
+    {
+        return 0;
+    }
+    float yw2 = q->v.y * q->v.y + q->s * q->s;
+    if (yw2 <= 0.0f)
+    {
+        return 0;
+    }
+    float inv_len = 1.0f / sqrtf(yw2);
+    q->v.x = 0.0f;
+    q->v.y *= inv_len;
+    q->v.z = 0.0f;
+    q->s *= inv_len;
+    return 1;
+}
+
+static void ymir_soa_scrub_locked_angular_velocity(b3BodyId body)
+{
+    b3MotionLocks locks = b3Body_GetMotionLocks(body);
+    if (locks.angularX || locks.angularY || locks.angularZ)
+    {
+        b3Vec3 w = b3Body_GetAngularVelocity(body);
+        if ((locks.angularX && w.x != 0.0f) ||
+            (locks.angularY && w.y != 0.0f) ||
+            (locks.angularZ && w.z != 0.0f))
+        {
+            b3Body_SetAngularVelocity(body, w);
+        }
+    }
+}
+
 static int ymir_soa_is_anchor(uint32_t kind)
 {
     return kind == YMIR_SOA_KIND_ANCHOR;
@@ -946,16 +1008,14 @@ static int32_t ymir_soa_check_body(const ymir_box3d_soa_world* world, const ymir
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
-    float q2 = 0.0f;
-    for (int i = 0; i < 4; ++i)
+    b3Quat q;
+    if (!ymir_soa_parse_unit_quat(d->rotation, &q))
     {
-        if (!ymir_soa_finite(d->rotation[i]))
-        {
-            return YMIR_SOA_INVALID_ARGUMENT;
-        }
-        q2 += d->rotation[i] * d->rotation[i];
+        return YMIR_SOA_INVALID_ARGUMENT;
     }
-    if (fabsf(q2 - 1.0f) > 1e-3f)
+    int lock_xz = (d->flags & (YMIR_SOA_BODY_LOCK_ANGULAR_X | YMIR_SOA_BODY_LOCK_ANGULAR_Z)) ==
+                  (YMIR_SOA_BODY_LOCK_ANGULAR_X | YMIR_SOA_BODY_LOCK_ANGULAR_Z);
+    if (!ymir_soa_validate_locked_quat(&q, lock_xz))
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
@@ -1076,13 +1136,19 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
         return status;
     }
 
+    b3Quat rot;
+    ymir_soa_parse_unit_quat(d->rotation, &rot);
+    int lock_xz = (d->flags & (YMIR_SOA_BODY_LOCK_ANGULAR_X | YMIR_SOA_BODY_LOCK_ANGULAR_Z)) ==
+                  (YMIR_SOA_BODY_LOCK_ANGULAR_X | YMIR_SOA_BODY_LOCK_ANGULAR_Z);
+    ymir_soa_validate_locked_quat(&rot, lock_xz);
+
     int slot = ymir_soa_body_slot(world);
     b3BodyDef body_def = b3DefaultBodyDef();
     body_def.type = ymir_soa_is_anchor(d->kind) ? b3_kinematicBody
                     : ymir_soa_is_dynamic(d->kind) ? b3_dynamicBody
                                                    : b3_staticBody;
     body_def.position = (b3Vec3){d->position[0], d->position[1], d->position[2]};
-    body_def.rotation = (b3Quat){{d->rotation[0], d->rotation[1], d->rotation[2]}, d->rotation[3]};
+    body_def.rotation = rot;
     body_def.linearVelocity = (b3Vec3){d->velocity[0], d->velocity[1], d->velocity[2]};
     body_def.motionLocks.angularX = (d->flags & YMIR_SOA_BODY_LOCK_ANGULAR_X) != 0u;
     body_def.motionLocks.angularY = (d->flags & YMIR_SOA_BODY_LOCK_ANGULAR_Y) != 0u;
@@ -1673,7 +1739,14 @@ static int32_t ymir_soa_apply_write_lanes(ymir_box3d_soa_world* world)
             }
             if (torque.x != 0.0f || torque.y != 0.0f || torque.z != 0.0f)
             {
-                b3Body_ApplyTorque(world->bodies[i], torque, true);
+                b3MotionLocks locks = b3Body_GetMotionLocks(world->bodies[i]);
+                if (locks.angularX) torque.x = 0.0f;
+                if (locks.angularY) torque.y = 0.0f;
+                if (locks.angularZ) torque.z = 0.0f;
+                if (torque.x != 0.0f || torque.y != 0.0f || torque.z != 0.0f)
+                {
+                    b3Body_ApplyTorque(world->bodies[i], torque, true);
+                }
             }
         }
         for (int k = 0; k < YMIR_SOA_WRITE_LANES; ++k)
@@ -2009,17 +2082,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_step(ymir_box3d_soa_world* world, f
         }
         else if (ymir_soa_is_dynamic(world->kind[i]))
         {
-            b3MotionLocks locks = b3Body_GetMotionLocks(world->bodies[i]);
-            if (locks.angularX || locks.angularY || locks.angularZ)
-            {
-                b3Vec3 w = b3Body_GetAngularVelocity(world->bodies[i]);
-                if ((locks.angularX && w.x != 0.0f) ||
-                    (locks.angularY && w.y != 0.0f) ||
-                    (locks.angularZ && w.z != 0.0f))
-                {
-                    b3Body_SetAngularVelocity(world->bodies[i], w);
-                }
-            }
+            ymir_soa_scrub_locked_angular_velocity(world->bodies[i]);
         }
     }
     ymir_soa_collect_facts(world);
@@ -2057,21 +2120,12 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_set_anchor_target(
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
-    float q2 = 0.0f;
-    for (int i = 0; i < 4; ++i)
-    {
-        if (!ymir_soa_finite(rotation[i]))
-        {
-            return YMIR_SOA_INVALID_ARGUMENT;
-        }
-        q2 += rotation[i] * rotation[i];
-    }
-    if (fabsf(q2 - 1.0f) > 1e-3f)
+    b3Quat rot;
+    if (!ymir_soa_parse_unit_quat(rotation, &rot))
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
-    b3WorldTransform target = {
-        {position[0], position[1], position[2]}, {{rotation[0], rotation[1], rotation[2]}, rotation[3]}};
+    b3WorldTransform target = {{position[0], position[1], position[2]}, rot};
     b3Body_SetTargetTransform(world->bodies[lane], target, time_step, true);
     return YMIR_SOA_OK;
 }
@@ -2086,8 +2140,11 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_apply_impulse(
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
+    b3BodyId body = world->bodies[lane];
     b3Body_ApplyLinearImpulse(
-        world->bodies[lane], (b3Vec3){impulse[0], impulse[1], impulse[2]}, (b3Pos){point[0], point[1], point[2]}, true);
+        body, (b3Vec3){impulse[0], impulse[1], impulse[2]}, (b3Pos){point[0], point[1], point[2]}, true);
+    ymir_soa_scrub_locked_angular_velocity(body);
+    ymir_soa_refresh(world, lane);
     return YMIR_SOA_OK;
 }
 
@@ -2272,22 +2329,16 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_set_body_motion(
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
+    b3BodyId body = world->bodies[lane];
+    b3Quat next_rot = {0};
     if ((mask & YMIR_SOA_MOTION_ROT) != 0u)
     {
-        if (rotation == NULL)
+        if (!ymir_soa_parse_unit_quat(rotation, &next_rot))
         {
             return YMIR_SOA_INVALID_ARGUMENT;
         }
-        float q2 = 0.0f;
-        for (int i = 0; i < 4; ++i)
-        {
-            if (!ymir_soa_finite(rotation[i]))
-            {
-                return YMIR_SOA_INVALID_ARGUMENT;
-            }
-            q2 += rotation[i] * rotation[i];
-        }
-        if (fabsf(q2 - 1.0f) > 1e-3f)
+        b3MotionLocks locks = b3Body_GetMotionLocks(body);
+        if (!ymir_soa_validate_locked_quat(&next_rot, locks.angularX && locks.angularZ))
         {
             return YMIR_SOA_INVALID_ARGUMENT;
         }
@@ -2301,14 +2352,13 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_set_body_motion(
         return YMIR_SOA_INVALID_ARGUMENT;
     }
 
-    b3BodyId body = world->bodies[lane];
     if ((mask & (YMIR_SOA_MOTION_POS | YMIR_SOA_MOTION_ROT)) != 0u)
     {
         b3Pos pos = (mask & YMIR_SOA_MOTION_POS) != 0u
                         ? (b3Pos){position[0], position[1], position[2]}
                         : b3Body_GetPosition(body);
         b3Quat rot = (mask & YMIR_SOA_MOTION_ROT) != 0u
-                        ? (b3Quat){{rotation[0], rotation[1], rotation[2]}, rotation[3]}
+                        ? next_rot
                         : b3Body_GetRotation(body);
         b3Body_SetTransform(body, pos, rot);
     }
@@ -2320,6 +2370,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_set_body_motion(
     {
         b3Body_SetAngularVelocity(body, (b3Vec3){ang_vel[0], ang_vel[1], ang_vel[2]});
     }
+    ymir_soa_scrub_locked_angular_velocity(body);
     ymir_soa_refresh(world, lane);
     return YMIR_SOA_OK;
 }
