@@ -467,4 +467,40 @@ public sealed class Box3DSoaTerrainTests
         Assert.True(compiledHf.IsDisposed);
         Assert.Equal((uint)Box3DSoaKind.StaticHeightField, world.View.Kind[attached]);
     }
+
+    [Fact]
+    public async Task Concurrent_Dispose_during_failing_AddStatic_never_reverts_IsDisposed_or_leaks()
+    {
+        var heights = new float[4];
+        var (vertices, indices) = BuildBoxPrismMesh(1f, 1f, 1f);
+
+        using var fullWorld = new Box3DSoaWorld(capacity: 1, gravityY: -G);
+        fullWorld.AddStaticBox(1, (0f, -10f, 0f), (1f, 1f, 1f));
+
+        int revertedToNotDisposed = 0;
+        for (int iter = 0; iter < 500; iter++)
+        {
+            var hf = Box3DSoaWorld.CompileHeightField(heights, 2, 2, (1f, 1f, 1f), -1f, 1f);
+            var mesh = Box3DSoaWorld.CompileMesh(vertices, indices);
+            using var start = new ManualResetEventSlim(false);
+
+            var disposeTask = Task.Run(() =>
+            {
+                start.Wait();
+                hf.Dispose();
+                mesh.Dispose();
+            });
+
+            start.Set();
+            try { fullWorld.AddStaticHeightField(2, (0f, 0f, 0f), hf); } catch (InvalidOperationException) { }
+            try { fullWorld.AddStaticMesh(3, (5f, 0f, 0f), mesh); } catch (InvalidOperationException) { }
+
+            await disposeTask;
+
+            if (!hf.IsDisposed) Interlocked.Increment(ref revertedToNotDisposed);
+            if (!mesh.IsDisposed) Interlocked.Increment(ref revertedToNotDisposed);
+        }
+
+        Assert.Equal(0, revertedToNotDisposed);
+    }
 }

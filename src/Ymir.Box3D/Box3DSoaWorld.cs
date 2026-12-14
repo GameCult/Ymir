@@ -1102,13 +1102,18 @@ public readonly unsafe struct Box3DSoaView
 public sealed class Box3DCompiledHeightField : IDisposable
 {
     private nint _handle;
+    private int _disposed;
 
     internal Box3DCompiledHeightField(nint handle) => _handle = handle;
 
-    public bool IsDisposed => Volatile.Read(ref _handle) == 0;
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _handle) == 0;
 
     internal nint BorrowHandleOrThrow()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            throw new ObjectDisposedException(nameof(Box3DCompiledHeightField));
+        }
         var h = Interlocked.Exchange(ref _handle, 0);
         if (h == 0)
         {
@@ -1117,20 +1122,41 @@ public sealed class Box3DCompiledHeightField : IDisposable
         return h;
     }
 
+    internal void MarkConsumed()
+    {
+        Interlocked.Exchange(ref _disposed, 1);
+        GC.SuppressFinalize(this);
+    }
+
     internal void ReturnHandle(nint handle)
     {
         if (handle == 0)
         {
             return;
         }
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_heightfield(handle);
+            return;
+        }
         if (Interlocked.CompareExchange(ref _handle, handle, 0) != 0)
         {
             Box3DSoaNative.ymir_box3d_soa_destroy_compiled_heightfield(handle);
+            return;
+        }
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            var raced = Interlocked.Exchange(ref _handle, 0);
+            if (raced != 0)
+            {
+                Box3DSoaNative.ymir_box3d_soa_destroy_compiled_heightfield(raced);
+            }
         }
     }
 
     ~Box3DCompiledHeightField()
     {
+        Interlocked.Exchange(ref _disposed, 1);
         var h = Interlocked.Exchange(ref _handle, 0);
         if (h != 0)
         {
@@ -1140,6 +1166,7 @@ public sealed class Box3DCompiledHeightField : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _disposed, 1);
         var h = Interlocked.Exchange(ref _handle, 0);
         if (h != 0)
         {
@@ -1158,13 +1185,18 @@ public sealed class Box3DCompiledHeightField : IDisposable
 public sealed class Box3DCompiledMesh : IDisposable
 {
     private nint _handle;
+    private int _disposed;
 
     internal Box3DCompiledMesh(nint handle) => _handle = handle;
 
-    public bool IsDisposed => Volatile.Read(ref _handle) == 0;
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _handle) == 0;
 
     internal nint BorrowHandleOrThrow()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            throw new ObjectDisposedException(nameof(Box3DCompiledMesh));
+        }
         var h = Interlocked.Exchange(ref _handle, 0);
         if (h == 0)
         {
@@ -1173,20 +1205,41 @@ public sealed class Box3DCompiledMesh : IDisposable
         return h;
     }
 
+    internal void MarkConsumed()
+    {
+        Interlocked.Exchange(ref _disposed, 1);
+        GC.SuppressFinalize(this);
+    }
+
     internal void ReturnHandle(nint handle)
     {
         if (handle == 0)
         {
             return;
         }
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_mesh(handle);
+            return;
+        }
         if (Interlocked.CompareExchange(ref _handle, handle, 0) != 0)
         {
             Box3DSoaNative.ymir_box3d_soa_destroy_compiled_mesh(handle);
+            return;
+        }
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            var raced = Interlocked.Exchange(ref _handle, 0);
+            if (raced != 0)
+            {
+                Box3DSoaNative.ymir_box3d_soa_destroy_compiled_mesh(raced);
+            }
         }
     }
 
     ~Box3DCompiledMesh()
     {
+        Interlocked.Exchange(ref _disposed, 1);
         var h = Interlocked.Exchange(ref _handle, 0);
         if (h != 0)
         {
@@ -1196,6 +1249,7 @@ public sealed class Box3DCompiledMesh : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _disposed, 1);
         var h = Interlocked.Exchange(ref _handle, 0);
         if (h != 0)
         {
@@ -1371,7 +1425,7 @@ public sealed class Box3DSoaWorld : IDisposable
                 ref native, friction, restitution, materialId, out var index);
             if (status == 0)
             {
-                GC.SuppressFinalize(compiled);
+                compiled.MarkConsumed();
                 return BodyHandleOf(index);
             }
             Check(status);
@@ -1404,7 +1458,7 @@ public sealed class Box3DSoaWorld : IDisposable
                 ref native, friction, restitution, materialId, out var index);
             if (status == 0)
             {
-                GC.SuppressFinalize(compiled);
+                compiled.MarkConsumed();
                 return BodyHandleOf(index);
             }
             Check(status);
@@ -1437,7 +1491,7 @@ public sealed class Box3DSoaWorld : IDisposable
                 ref native, friction, restitution, materialId, out var newGen);
             if (status == 0)
             {
-                GC.SuppressFinalize(compiled);
+                compiled.MarkConsumed();
                 return new Box3DSoaBodyHandle(body.Lane, newGen);
             }
             Check(status);
@@ -1470,7 +1524,7 @@ public sealed class Box3DSoaWorld : IDisposable
                 ref native, friction, restitution, materialId, out var newGen);
             if (status == 0)
             {
-                GC.SuppressFinalize(compiled);
+                compiled.MarkConsumed();
                 return new Box3DSoaBodyHandle(body.Lane, newGen);
             }
             Check(status);
