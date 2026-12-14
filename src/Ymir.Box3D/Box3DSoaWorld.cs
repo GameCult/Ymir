@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -652,6 +653,49 @@ internal static unsafe partial class Box3DSoaNative
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_compile_heightfield(
+        float* heights, int countX, int countZ, float scaleX, float scaleY, float scaleZ,
+        float minHeight, float maxHeight, out nint compiled);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void ymir_box3d_soa_destroy_compiled_heightfield(nint compiled);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_compile_mesh(
+        float* verticesXyz, int vertexCount, int* triangleIndices, int triangleCount, out nint compiled);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void ymir_box3d_soa_destroy_compiled_mesh(nint compiled);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_add_compiled_static_heightfield(
+        nint world, ulong stableId, float originX, float originY, float originZ,
+        ref nint compiledIo, float friction, float restitution, ulong materialId, out int index);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_add_compiled_static_mesh(
+        nint world, ulong stableId, float originX, float originY, float originZ,
+        ref nint compiledIo, float friction, float restitution, ulong materialId, out int index);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_swap_static_heightfield(
+        nint world, int lane, uint generation, float originX, float originY, float originZ,
+        ref nint compiledIo, float friction, float restitution, ulong materialId, out uint outGeneration);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_swap_static_mesh(
+        nint world, int lane, uint generation, float originX, float originY, float originZ,
+        ref nint compiledIo, float friction, float restitution, ulong materialId, out uint outGeneration);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int ymir_box3d_soa_add_static_heightfield(
         nint world, ulong stableId, float originX, float originY, float originZ,
         float* heights, int countX, int countZ, float scaleX, float scaleY, float scaleZ,
@@ -1049,9 +1093,121 @@ public readonly unsafe struct Box3DSoaView
 /// Not thread-safe: Dispose must not race Step or a lane read. Dispose frees the native world; an
 /// undisposed world leaks it (no finalizer by design in this cut).
 /// </summary>
+/// <summary>
+/// Opaque native handle to an off-thread compiled Box3D heightfield BVH.
+/// Thread-safe to compile and dispose; ownership transfers to <see cref="Box3DSoaWorld"/>
+/// when accepted by <see cref="Box3DSoaWorld.AddStaticHeightField(ulong, ValueTuple{float, float, float}, Box3DCompiledHeightField, float, float, ulong)"/>
+/// or <see cref="Box3DSoaWorld.SwapStaticHeightField"/>.
+/// </summary>
+public sealed class Box3DCompiledHeightField : IDisposable
+{
+    private nint _handle;
+
+    internal Box3DCompiledHeightField(nint handle) => _handle = handle;
+
+    public bool IsDisposed => Volatile.Read(ref _handle) == 0;
+
+    internal nint BorrowHandleOrThrow()
+    {
+        var h = Interlocked.Exchange(ref _handle, 0);
+        if (h == 0)
+        {
+            throw new ObjectDisposedException(nameof(Box3DCompiledHeightField));
+        }
+        return h;
+    }
+
+    internal void ReturnHandle(nint handle)
+    {
+        if (handle == 0)
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _handle, handle, 0) != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_heightfield(handle);
+        }
+    }
+
+    ~Box3DCompiledHeightField()
+    {
+        var h = Interlocked.Exchange(ref _handle, 0);
+        if (h != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_heightfield(h);
+        }
+    }
+
+    public void Dispose()
+    {
+        var h = Interlocked.Exchange(ref _handle, 0);
+        if (h != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_heightfield(h);
+        }
+        GC.SuppressFinalize(this);
+    }
+}
+
+/// <summary>
+/// Opaque native handle to an off-thread compiled Box3D static triangle mesh BVH.
+/// Thread-safe to compile and dispose; ownership transfers to <see cref="Box3DSoaWorld"/>
+/// when accepted by <see cref="Box3DSoaWorld.AddStaticMesh(ulong, ValueTuple{float, float, float}, Box3DCompiledMesh, float, float, ulong)"/>
+/// or <see cref="Box3DSoaWorld.SwapStaticMesh"/>.
+/// </summary>
+public sealed class Box3DCompiledMesh : IDisposable
+{
+    private nint _handle;
+
+    internal Box3DCompiledMesh(nint handle) => _handle = handle;
+
+    public bool IsDisposed => Volatile.Read(ref _handle) == 0;
+
+    internal nint BorrowHandleOrThrow()
+    {
+        var h = Interlocked.Exchange(ref _handle, 0);
+        if (h == 0)
+        {
+            throw new ObjectDisposedException(nameof(Box3DCompiledMesh));
+        }
+        return h;
+    }
+
+    internal void ReturnHandle(nint handle)
+    {
+        if (handle == 0)
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _handle, handle, 0) != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_mesh(handle);
+        }
+    }
+
+    ~Box3DCompiledMesh()
+    {
+        var h = Interlocked.Exchange(ref _handle, 0);
+        if (h != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_mesh(h);
+        }
+    }
+
+    public void Dispose()
+    {
+        var h = Interlocked.Exchange(ref _handle, 0);
+        if (h != 0)
+        {
+            Box3DSoaNative.ymir_box3d_soa_destroy_compiled_mesh(h);
+        }
+        GC.SuppressFinalize(this);
+    }
+}
+
 public sealed class Box3DSoaWorld : IDisposable
 {
-    private const uint ExpectedAbi = 22;
+    private const uint ExpectedAbi = 23;
     private static int s_abiVerified;
     private nint _handle;
 
@@ -1159,6 +1315,175 @@ public sealed class Box3DSoaWorld : IDisposable
         float friction = 0.6f, float restitution = 0f, ulong materialId = 0) =>
         AddBody(Describe(Box3DSoaKind.StaticBox, stableId, position, default, halfExtents, 0f,
             default, friction, restitution, -1, 0, 0f, materialId));
+
+    /// <summary>
+    /// Thread-safely compiles a Box3D heightfield BVH off-thread without touching any <see cref="Box3DSoaWorld"/>.
+    /// </summary>
+    public static unsafe Box3DCompiledHeightField CompileHeightField(
+        ReadOnlySpan<float> heights, int countX, int countZ,
+        (float X, float Y, float Z) scale, float minHeight, float maxHeight)
+    {
+        if (countX >= 2 && countZ >= 2 && (long)heights.Length != (long)countX * countZ)
+            throw new ArgumentException("Heights length must equal countX * countZ.", nameof(heights));
+        fixed (float* h = heights)
+        {
+            Check(Box3DSoaNative.ymir_box3d_soa_compile_heightfield(
+                countX >= 2 && countZ >= 2 ? h : null, countX, countZ,
+                scale.X, scale.Y, scale.Z, minHeight, maxHeight, out var compiled));
+            return new Box3DCompiledHeightField(compiled);
+        }
+    }
+
+    /// <summary>
+    /// Thread-safely compiles a Box3D static triangle mesh BVH off-thread without touching any <see cref="Box3DSoaWorld"/>.
+    /// </summary>
+    public static unsafe Box3DCompiledMesh CompileMesh(
+        ReadOnlySpan<Vector3> vertices, ReadOnlySpan<int> triangleIndices)
+    {
+        if (Unsafe.SizeOf<Vector3>() != sizeof(float) * 3)
+            throw new InvalidOperationException("Unexpected Vector3 layout.");
+        if (triangleIndices.Length % 3 != 0)
+            throw new ArgumentException("Triangle indices length must be a multiple of 3.", nameof(triangleIndices));
+        fixed (Vector3* v = vertices)
+        fixed (int* idx = triangleIndices)
+        {
+            Check(Box3DSoaNative.ymir_box3d_soa_compile_mesh(
+                (float*)v, vertices.Length, idx, triangleIndices.Length / 3, out var compiled));
+            return new Box3DCompiledMesh(compiled);
+        }
+    }
+
+    /// <summary>
+    /// Attaches a precompiled heightfield BVH at <paramref name="origin"/>. Consumes <paramref name="compiled"/>
+    /// only on success; if the world is full or the call fails, <paramref name="compiled"/> remains valid.
+    /// </summary>
+    public Box3DSoaBodyHandle AddStaticHeightField(
+        ulong stableId, (float X, float Y, float Z) origin, Box3DCompiledHeightField compiled,
+        float friction = 0.6f, float restitution = 0f, ulong materialId = 0)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        ArgumentNullException.ThrowIfNull(compiled);
+        var native = compiled.BorrowHandleOrThrow();
+        try
+        {
+            var status = Box3DSoaNative.ymir_box3d_soa_add_compiled_static_heightfield(
+                _handle, stableId, origin.X, origin.Y, origin.Z,
+                ref native, friction, restitution, materialId, out var index);
+            if (status == 0)
+            {
+                GC.SuppressFinalize(compiled);
+                return BodyHandleOf(index);
+            }
+            Check(status);
+            throw new UnreachableException();
+        }
+        finally
+        {
+            if (native != 0)
+            {
+                compiled.ReturnHandle(native);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Attaches a precompiled triangle mesh BVH at <paramref name="origin"/>. Consumes <paramref name="compiled"/>
+    /// only on success; if the world is full or the call fails, <paramref name="compiled"/> remains valid.
+    /// </summary>
+    public Box3DSoaBodyHandle AddStaticMesh(
+        ulong stableId, (float X, float Y, float Z) origin, Box3DCompiledMesh compiled,
+        float friction = 0.6f, float restitution = 0f, ulong materialId = 0)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        ArgumentNullException.ThrowIfNull(compiled);
+        var native = compiled.BorrowHandleOrThrow();
+        try
+        {
+            var status = Box3DSoaNative.ymir_box3d_soa_add_compiled_static_mesh(
+                _handle, stableId, origin.X, origin.Y, origin.Z,
+                ref native, friction, restitution, materialId, out var index);
+            if (status == 0)
+            {
+                GC.SuppressFinalize(compiled);
+                return BodyHandleOf(index);
+            }
+            Check(status);
+            throw new UnreachableException();
+        }
+        finally
+        {
+            if (native != 0)
+            {
+                compiled.ReturnHandle(native);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Swaps an existing static heightfield body's shape in place without freeing the lane or emitting
+    /// <see cref="Box3DSoaFacts.BodiesRemoved"/>. Bumps the lane's generation and returns the updated handle.
+    /// </summary>
+    public Box3DSoaBodyHandle SwapStaticHeightField(
+        Box3DSoaBodyHandle body, (float X, float Y, float Z) origin, Box3DCompiledHeightField compiled,
+        float friction = 0.6f, float restitution = 0f, ulong materialId = 0)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        ArgumentNullException.ThrowIfNull(compiled);
+        var native = compiled.BorrowHandleOrThrow();
+        try
+        {
+            var status = Box3DSoaNative.ymir_box3d_soa_swap_static_heightfield(
+                _handle, body.Lane, body.Generation, origin.X, origin.Y, origin.Z,
+                ref native, friction, restitution, materialId, out var newGen);
+            if (status == 0)
+            {
+                GC.SuppressFinalize(compiled);
+                return new Box3DSoaBodyHandle(body.Lane, newGen);
+            }
+            Check(status);
+            throw new UnreachableException();
+        }
+        finally
+        {
+            if (native != 0)
+            {
+                compiled.ReturnHandle(native);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Swaps an existing static mesh body's shape in place without freeing the lane or emitting
+    /// <see cref="Box3DSoaFacts.BodiesRemoved"/>. Bumps the lane's generation and returns the updated handle.
+    /// </summary>
+    public Box3DSoaBodyHandle SwapStaticMesh(
+        Box3DSoaBodyHandle body, (float X, float Y, float Z) origin, Box3DCompiledMesh compiled,
+        float friction = 0.6f, float restitution = 0f, ulong materialId = 0)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        ArgumentNullException.ThrowIfNull(compiled);
+        var native = compiled.BorrowHandleOrThrow();
+        try
+        {
+            var status = Box3DSoaNative.ymir_box3d_soa_swap_static_mesh(
+                _handle, body.Lane, body.Generation, origin.X, origin.Y, origin.Z,
+                ref native, friction, restitution, materialId, out var newGen);
+            if (status == 0)
+            {
+                GC.SuppressFinalize(compiled);
+                return new Box3DSoaBodyHandle(body.Lane, newGen);
+            }
+            Check(status);
+            throw new UnreachableException();
+        }
+        finally
+        {
+            if (native != 0)
+            {
+                compiled.ReturnHandle(native);
+            }
+        }
+    }
 
     /// <summary>
     /// Adds a static heightfield body at <paramref name="origin"/> with <paramref name="countX"/> columns along X

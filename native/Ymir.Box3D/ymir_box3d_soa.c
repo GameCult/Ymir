@@ -96,7 +96,7 @@ enum
     YMIR_SOA_JOINT_REMOVED = 4 // a retired joint's lane (destroy_joint): never accepted by add_joint
 };
 
-#define YMIR_SOA_ABI_VERSION 22u
+#define YMIR_SOA_ABI_VERSION 23u
 
 enum
 {
@@ -559,10 +559,11 @@ typedef struct ymir_box3d_soa_world
     ymir_box3d_soa_body_removed_fact* body_removed_pending; // removals since the last step
     ymir_box3d_soa_joint_removed_fact* joint_removed_facts; // `joint_capacity` entries
     ymir_box3d_soa_joint_removed_fact* joint_removed_pending;
-    ymir_soa_retired_shape* retired_shapes; // `capacity` entries
+    ymir_soa_retired_shape* retired_shapes; // dynamically grown, initially `capacity` entries
     uint32_t body_removed_pending_count;
     uint32_t joint_removed_pending_count;
     uint32_t retired_count;
+    uint32_t retired_capacity;
     b3ContactData* contact_scratch; // `capacity` entries: a body has one shape, so at most capacity - 1 contacts
     b3Vec3 gravity;
     ymir_particles* particles; // NULL when created without particle capacity: the step then runs exactly as ABI 8
@@ -909,6 +910,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
     world->joint_removed_facts = (ymir_box3d_soa_joint_removed_fact*)calloc(m, sizeof(ymir_box3d_soa_joint_removed_fact));
     world->joint_removed_pending = (ymir_box3d_soa_joint_removed_fact*)calloc(m, sizeof(ymir_box3d_soa_joint_removed_fact));
     world->retired_shapes = (ymir_soa_retired_shape*)calloc(n, sizeof(ymir_soa_retired_shape));
+    world->retired_capacity = (uint32_t)capacity;
     world->contact_scratch = (b3ContactData*)calloc(n, sizeof(b3ContactData));
     world->gravity = (b3Vec3){gravity_x, gravity_y, gravity_z};
     if (particle_capacities != NULL && (particle_capacities->particles > 0 || particle_capacities->distances > 0 || particle_capacities->bends > 0 ||
@@ -1226,20 +1228,55 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
     return YMIR_SOA_OK;
 }
 
-// Creates a static heightfield body at `origin` with CCW top-facing triangles (`clockwiseWinding = false`).
-// `ymir_box3d_soa_world` owns the `b3HeightFieldData*` for the slot's life and destroys it after the body on remove/destroy.
-YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_heightfield(
-    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
-    const float* heights, int32_t count_x, int32_t count_z, float scale_x, float scale_y, float scale_z,
-    float min_height, float max_height, float friction, float restitution, uint64_t material_id, int32_t* index)
+typedef struct ymir_box3d_compiled_heightfield
 {
-    if (world == NULL || heights == NULL || count_x < 2 || count_z < 2 ||
-        (int64_t)count_x * (int64_t)count_z > 64LL * 1024 * 1024 || !ymir_soa_finite(origin_x) ||
-        !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) || !ymir_soa_finite(scale_x) ||
+    b3HeightFieldData* hf;
+} ymir_box3d_compiled_heightfield;
+
+typedef struct ymir_box3d_compiled_mesh
+{
+    b3MeshData* mesh;
+} ymir_box3d_compiled_mesh;
+
+static int32_t ymir_soa_ensure_retired_capacity(ymir_box3d_soa_world* world)
+{
+    if (world->retired_count < world->retired_capacity)
+    {
+        return YMIR_SOA_OK;
+    }
+    uint32_t new_cap = world->retired_capacity > 0u ? world->retired_capacity * 2u : 16u;
+    if (new_cap <= world->retired_capacity)
+    {
+        return YMIR_SOA_OUT_OF_MEMORY;
+    }
+    ymir_soa_retired_shape* grown = (ymir_soa_retired_shape*)realloc(
+        world->retired_shapes, (size_t)new_cap * sizeof(ymir_soa_retired_shape));
+    if (grown == NULL)
+    {
+        return YMIR_SOA_OUT_OF_MEMORY;
+    }
+    world->retired_shapes = grown;
+    world->retired_capacity = new_cap;
+    return YMIR_SOA_OK;
+}
+
+static void ymir_soa_push_retired_shape(
+    ymir_box3d_soa_world* world, b3ShapeId shape, int32_t lane, uint64_t stable_id)
+{
+    assert(world->retired_count < world->retired_capacity);
+    world->retired_shapes[world->retired_count++] = (ymir_soa_retired_shape){shape, lane, stable_id};
+}
+
+// Pure thread-safe heightfield validation + Box3D BVH build (no world state touched).
+static int32_t ymir_soa_compile_heightfield_data(
+    const float* heights, int32_t count_x, int32_t count_z, float scale_x, float scale_y, float scale_z,
+    float min_height, float max_height, b3HeightFieldData** out_hf)
+{
+    if (out_hf == NULL || heights == NULL || count_x < 2 || count_z < 2 ||
+        (int64_t)count_x * (int64_t)count_z > 64LL * 1024 * 1024 || !ymir_soa_finite(scale_x) ||
         !ymir_soa_finite(scale_y) || !ymir_soa_finite(scale_z) || scale_x <= 0.0f || scale_y <= 0.0f ||
         scale_z <= 0.0f || !ymir_soa_finite(min_height) || !ymir_soa_finite(max_height) ||
-        min_height > max_height || !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) ||
-        friction < 0.0f || restitution < 0.0f)
+        min_height > max_height)
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
@@ -1262,11 +1299,6 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_heightfield(
         {
             return YMIR_SOA_INVALID_ARGUMENT;
         }
-    }
-    int32_t status = ymir_soa_check_static_slot(world, stable_id);
-    if (status != YMIR_SOA_OK)
-    {
-        return status;
     }
 
     float* heights_copy = (float*)malloc((size_t)height_count * sizeof(float));
@@ -1291,45 +1323,17 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_heightfield(
     {
         return YMIR_SOA_INTERNAL_ERROR;
     }
-
-    int slot = ymir_soa_body_slot(world);
-    b3BodyDef body_def = b3DefaultBodyDef();
-    body_def.type = b3_staticBody;
-    body_def.position = (b3Vec3){origin_x, origin_y, origin_z};
-    body_def.enableSleep = false;
-    body_def.userData = (void*)((uintptr_t)slot + 1u);
-    b3BodyId body = b3CreateBody(world->world_id, &body_def);
-    if (B3_IS_NULL(body))
-    {
-        b3DestroyHeightField(hf);
-        return YMIR_SOA_INTERNAL_ERROR;
-    }
-
-    b3ShapeDef shape_def = ymir_soa_static_shape_def(stable_id, friction, restitution, material_id);
-    b3ShapeId shape = b3CreateHeightFieldShape(body, &shape_def, hf);
-    if (B3_IS_NULL(shape))
-    {
-        b3DestroyBody(body);
-        b3DestroyHeightField(hf);
-        return YMIR_SOA_INTERNAL_ERROR;
-    }
-
-    ymir_soa_commit_static_slot(
-        world, slot, body, YMIR_SOA_KIND_STATIC_HEIGHTFIELD, stable_id, material_id, hf, NULL, index);
+    *out_hf = hf;
     return YMIR_SOA_OK;
 }
 
-// Creates a static triangle mesh body at `origin` with CCW outward-facing triangles.
-// `ymir_box3d_soa_world` owns the `b3MeshData*` for the slot's life and destroys it after the body on remove/destroy.
-YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
-    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+// Pure thread-safe triangle mesh validation + Box3D BVH build (no world state touched).
+static int32_t ymir_soa_compile_mesh_data(
     const float* vertices_xyz, int32_t vertex_count, const int32_t* triangle_indices, int32_t triangle_count,
-    float friction, float restitution, uint64_t material_id, int32_t* index)
+    b3MeshData** out_mesh)
 {
-    if (world == NULL || vertices_xyz == NULL || triangle_indices == NULL || vertex_count < 3 || triangle_count <= 0 ||
-        vertex_count > 32 * 1024 * 1024 || triangle_count > 16 * 1024 * 1024 ||
-        !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
-        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    if (out_mesh == NULL || vertices_xyz == NULL || triangle_indices == NULL || vertex_count < 3 || triangle_count <= 0 ||
+        vertex_count > 32 * 1024 * 1024 || triangle_count > 16 * 1024 * 1024)
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
@@ -1384,11 +1388,6 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
-    int32_t status = ymir_soa_check_static_slot(world, stable_id);
-    if (status != YMIR_SOA_OK)
-    {
-        return status;
-    }
 
     b3Vec3* verts = (b3Vec3*)malloc((size_t)vertex_count * sizeof(b3Vec3));
     int32_t* indices = (int32_t*)malloc((size_t)index_count * sizeof(int32_t));
@@ -1417,7 +1416,14 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
+    *out_mesh = mesh;
+    return YMIR_SOA_OK;
+}
 
+static int32_t ymir_soa_attach_static_heightfield_data(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    b3HeightFieldData* hf, float friction, float restitution, uint64_t material_id, int32_t* index)
+{
     int slot = ymir_soa_body_slot(world);
     b3BodyDef body_def = b3DefaultBodyDef();
     body_def.type = b3_staticBody;
@@ -1427,7 +1433,35 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
     b3BodyId body = b3CreateBody(world->world_id, &body_def);
     if (B3_IS_NULL(body))
     {
-        b3DestroyMesh(mesh);
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    b3ShapeDef shape_def = ymir_soa_static_shape_def(stable_id, friction, restitution, material_id);
+    b3ShapeId shape = b3CreateHeightFieldShape(body, &shape_def, hf);
+    if (B3_IS_NULL(shape))
+    {
+        b3DestroyBody(body);
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    ymir_soa_commit_static_slot(
+        world, slot, body, YMIR_SOA_KIND_STATIC_HEIGHTFIELD, stable_id, material_id, hf, NULL, index);
+    return YMIR_SOA_OK;
+}
+
+static int32_t ymir_soa_attach_static_mesh_data(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    b3MeshData* mesh, float friction, float restitution, uint64_t material_id, int32_t* index)
+{
+    int slot = ymir_soa_body_slot(world);
+    b3BodyDef body_def = b3DefaultBodyDef();
+    body_def.type = b3_staticBody;
+    body_def.position = (b3Vec3){origin_x, origin_y, origin_z};
+    body_def.enableSleep = false;
+    body_def.userData = (void*)((uintptr_t)slot + 1u);
+    b3BodyId body = b3CreateBody(world->world_id, &body_def);
+    if (B3_IS_NULL(body))
+    {
         return YMIR_SOA_INTERNAL_ERROR;
     }
 
@@ -1436,12 +1470,334 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
     if (B3_IS_NULL(shape))
     {
         b3DestroyBody(body);
-        b3DestroyMesh(mesh);
         return YMIR_SOA_INTERNAL_ERROR;
     }
 
     ymir_soa_commit_static_slot(
         world, slot, body, YMIR_SOA_KIND_STATIC_MESH, stable_id, material_id, NULL, mesh, index);
+    return YMIR_SOA_OK;
+}
+
+// Thread-safe off-thread compilation of a Box3D heightfield BVH.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_compile_heightfield(
+    const float* heights, int32_t count_x, int32_t count_z, float scale_x, float scale_y, float scale_z,
+    float min_height, float max_height, ymir_box3d_compiled_heightfield** out_compiled)
+{
+    if (out_compiled == NULL)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    *out_compiled = NULL;
+    b3HeightFieldData* hf = NULL;
+    int32_t status = ymir_soa_compile_heightfield_data(
+        heights, count_x, count_z, scale_x, scale_y, scale_z, min_height, max_height, &hf);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    ymir_box3d_compiled_heightfield* compiled =
+        (ymir_box3d_compiled_heightfield*)malloc(sizeof(ymir_box3d_compiled_heightfield));
+    if (compiled == NULL)
+    {
+        b3DestroyHeightField(hf);
+        return YMIR_SOA_OUT_OF_MEMORY;
+    }
+    compiled->hf = hf;
+    *out_compiled = compiled;
+    return YMIR_SOA_OK;
+}
+
+// Thread-safe destruction of an unconsumed compiled heightfield BVH.
+YMIR_EXPORT void YMIR_CALL ymir_box3d_soa_destroy_compiled_heightfield(ymir_box3d_compiled_heightfield* compiled)
+{
+    if (compiled == NULL)
+    {
+        return;
+    }
+    if (compiled->hf != NULL)
+    {
+        b3DestroyHeightField(compiled->hf);
+    }
+    free(compiled);
+}
+
+// Thread-safe off-thread compilation of a Box3D static triangle mesh BVH.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_compile_mesh(
+    const float* vertices_xyz, int32_t vertex_count, const int32_t* triangle_indices, int32_t triangle_count,
+    ymir_box3d_compiled_mesh** out_compiled)
+{
+    if (out_compiled == NULL)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    *out_compiled = NULL;
+    b3MeshData* mesh = NULL;
+    int32_t status = ymir_soa_compile_mesh_data(vertices_xyz, vertex_count, triangle_indices, triangle_count, &mesh);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    ymir_box3d_compiled_mesh* compiled = (ymir_box3d_compiled_mesh*)malloc(sizeof(ymir_box3d_compiled_mesh));
+    if (compiled == NULL)
+    {
+        b3DestroyMesh(mesh);
+        return YMIR_SOA_OUT_OF_MEMORY;
+    }
+    compiled->mesh = mesh;
+    *out_compiled = compiled;
+    return YMIR_SOA_OK;
+}
+
+// Thread-safe destruction of an unconsumed compiled triangle mesh BVH.
+YMIR_EXPORT void YMIR_CALL ymir_box3d_soa_destroy_compiled_mesh(ymir_box3d_compiled_mesh* compiled)
+{
+    if (compiled == NULL)
+    {
+        return;
+    }
+    if (compiled->mesh != NULL)
+    {
+        b3DestroyMesh(compiled->mesh);
+    }
+    free(compiled);
+}
+
+// Attaches a precompiled heightfield BVH to the world. Atomically consumes `*compiled_io` (setting it to NULL)
+// ONLY on YMIR_SOA_OK; on YMIR_SOA_FULL or any error, `*compiled_io` remains intact and owned by the caller.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_compiled_static_heightfield(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    ymir_box3d_compiled_heightfield** compiled_io, float friction, float restitution, uint64_t material_id, int32_t* index)
+{
+    if (world == NULL || compiled_io == NULL || *compiled_io == NULL || (*compiled_io)->hf == NULL ||
+        !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
+        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    int32_t status = ymir_soa_check_static_slot(world, stable_id);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    b3HeightFieldData* hf = (*compiled_io)->hf;
+    status = ymir_soa_attach_static_heightfield_data(
+        world, stable_id, origin_x, origin_y, origin_z, hf, friction, restitution, material_id, index);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    free(*compiled_io);
+    *compiled_io = NULL;
+    return YMIR_SOA_OK;
+}
+
+// Attaches a precompiled triangle mesh BVH to the world. Atomically consumes `*compiled_io` (setting it to NULL)
+// ONLY on YMIR_SOA_OK; on YMIR_SOA_FULL or any error, `*compiled_io` remains intact and owned by the caller.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_compiled_static_mesh(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    ymir_box3d_compiled_mesh** compiled_io, float friction, float restitution, uint64_t material_id, int32_t* index)
+{
+    if (world == NULL || compiled_io == NULL || *compiled_io == NULL || (*compiled_io)->mesh == NULL ||
+        !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
+        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    int32_t status = ymir_soa_check_static_slot(world, stable_id);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    b3MeshData* mesh = (*compiled_io)->mesh;
+    status = ymir_soa_attach_static_mesh_data(
+        world, stable_id, origin_x, origin_y, origin_z, mesh, friction, restitution, material_id, index);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    free(*compiled_io);
+    *compiled_io = NULL;
+    return YMIR_SOA_OK;
+}
+
+// Replaces an existing static heightfield body's shape in place without freeing or reallocating the body lane.
+// Retires the old shape (waking touching bodies and emitting EndTouch on next step), bumps body_generation[lane]++,
+// does not emit a BodyRemoved fact, and consumes `*compiled_io` only on YMIR_SOA_OK.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_swap_static_heightfield(
+    ymir_box3d_soa_world* world, int32_t lane, uint32_t generation, float origin_x, float origin_y, float origin_z,
+    ymir_box3d_compiled_heightfield** compiled_io, float friction, float restitution, uint64_t material_id,
+    uint32_t* out_generation)
+{
+    if (world == NULL || lane < 0 || lane >= world->count ||
+        world->kind[lane] != YMIR_SOA_KIND_STATIC_HEIGHTFIELD || world->body_generation[lane] != generation ||
+        compiled_io == NULL || *compiled_io == NULL || (*compiled_io)->hf == NULL ||
+        !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
+        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    int32_t retire_status = ymir_soa_ensure_retired_capacity(world);
+    if (retire_status != YMIR_SOA_OK)
+    {
+        return retire_status;
+    }
+
+    b3BodyId body = world->bodies[lane];
+    b3ShapeId old_shape;
+    if (b3Body_GetShapes(body, &old_shape, 1) == 1)
+    {
+        ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
+        b3DestroyShape(old_shape, false);
+    }
+
+    b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
+    b3ShapeDef shape_def = ymir_soa_static_shape_def(world->stable_id[lane], friction, restitution, material_id);
+    b3ShapeId new_shape = b3CreateHeightFieldShape(body, &shape_def, (*compiled_io)->hf);
+    if (B3_IS_NULL(new_shape))
+    {
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    if (world->heightfields[lane] != NULL)
+    {
+        b3DestroyHeightField(world->heightfields[lane]);
+    }
+    world->heightfields[lane] = (*compiled_io)->hf;
+    free(*compiled_io);
+    *compiled_io = NULL;
+
+    world->material_id[lane] = material_id;
+    world->body_generation[lane] += 1u;
+    ymir_soa_refresh(world, lane);
+    if (out_generation != NULL)
+    {
+        *out_generation = world->body_generation[lane];
+    }
+    return YMIR_SOA_OK;
+}
+
+// Replaces an existing static mesh body's shape in place without freeing or reallocating the body lane.
+// Retires the old shape (waking touching bodies and emitting EndTouch on next step), bumps body_generation[lane]++,
+// does not emit a BodyRemoved fact, and consumes `*compiled_io` only on YMIR_SOA_OK.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_swap_static_mesh(
+    ymir_box3d_soa_world* world, int32_t lane, uint32_t generation, float origin_x, float origin_y, float origin_z,
+    ymir_box3d_compiled_mesh** compiled_io, float friction, float restitution, uint64_t material_id,
+    uint32_t* out_generation)
+{
+    if (world == NULL || lane < 0 || lane >= world->count ||
+        world->kind[lane] != YMIR_SOA_KIND_STATIC_MESH || world->body_generation[lane] != generation ||
+        compiled_io == NULL || *compiled_io == NULL || (*compiled_io)->mesh == NULL ||
+        !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
+        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    int32_t retire_status = ymir_soa_ensure_retired_capacity(world);
+    if (retire_status != YMIR_SOA_OK)
+    {
+        return retire_status;
+    }
+
+    b3BodyId body = world->bodies[lane];
+    b3ShapeId old_shape;
+    if (b3Body_GetShapes(body, &old_shape, 1) == 1)
+    {
+        ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
+        b3DestroyShape(old_shape, false);
+    }
+
+    b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
+    b3ShapeDef shape_def = ymir_soa_static_shape_def(world->stable_id[lane], friction, restitution, material_id);
+    b3ShapeId new_shape = b3CreateMeshShape(body, &shape_def, (*compiled_io)->mesh, (b3Vec3){1.0f, 1.0f, 1.0f});
+    if (B3_IS_NULL(new_shape))
+    {
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+
+    if (world->meshes[lane] != NULL)
+    {
+        b3DestroyMesh(world->meshes[lane]);
+    }
+    world->meshes[lane] = (*compiled_io)->mesh;
+    free(*compiled_io);
+    *compiled_io = NULL;
+
+    world->material_id[lane] = material_id;
+    world->body_generation[lane] += 1u;
+    ymir_soa_refresh(world, lane);
+    if (out_generation != NULL)
+    {
+        *out_generation = world->body_generation[lane];
+    }
+    return YMIR_SOA_OK;
+}
+
+// Creates a static heightfield body at `origin` with CCW top-facing triangles (`clockwiseWinding = false`).
+// `ymir_box3d_soa_world` owns the `b3HeightFieldData*` for the slot's life and destroys it after the body on remove/destroy.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_heightfield(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    const float* heights, int32_t count_x, int32_t count_z, float scale_x, float scale_y, float scale_z,
+    float min_height, float max_height, float friction, float restitution, uint64_t material_id, int32_t* index)
+{
+    if (world == NULL || !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
+        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    b3HeightFieldData* hf = NULL;
+    int32_t status = ymir_soa_compile_heightfield_data(
+        heights, count_x, count_z, scale_x, scale_y, scale_z, min_height, max_height, &hf);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    status = ymir_soa_check_static_slot(world, stable_id);
+    if (status != YMIR_SOA_OK)
+    {
+        b3DestroyHeightField(hf);
+        return status;
+    }
+    status = ymir_soa_attach_static_heightfield_data(
+        world, stable_id, origin_x, origin_y, origin_z, hf, friction, restitution, material_id, index);
+    if (status != YMIR_SOA_OK)
+    {
+        b3DestroyHeightField(hf);
+        return status;
+    }
+    return YMIR_SOA_OK;
+}
+
+// Creates a static triangle mesh body at `origin` with CCW outward-facing triangles.
+// `ymir_box3d_soa_world` owns the `b3MeshData*` for the slot's life and destroys it after the body on remove/destroy.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_static_mesh(
+    ymir_box3d_soa_world* world, uint64_t stable_id, float origin_x, float origin_y, float origin_z,
+    const float* vertices_xyz, int32_t vertex_count, const int32_t* triangle_indices, int32_t triangle_count,
+    float friction, float restitution, uint64_t material_id, int32_t* index)
+{
+    if (world == NULL || !ymir_soa_finite(origin_x) || !ymir_soa_finite(origin_y) || !ymir_soa_finite(origin_z) ||
+        !ymir_soa_finite(friction) || !ymir_soa_finite(restitution) || friction < 0.0f || restitution < 0.0f)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    b3MeshData* mesh = NULL;
+    int32_t status = ymir_soa_compile_mesh_data(vertices_xyz, vertex_count, triangle_indices, triangle_count, &mesh);
+    if (status != YMIR_SOA_OK)
+    {
+        return status;
+    }
+    status = ymir_soa_check_static_slot(world, stable_id);
+    if (status != YMIR_SOA_OK)
+    {
+        b3DestroyMesh(mesh);
+        return status;
+    }
+    status = ymir_soa_attach_static_mesh_data(
+        world, stable_id, origin_x, origin_y, origin_z, mesh, friction, restitution, material_id, index);
+    if (status != YMIR_SOA_OK)
+    {
+        b3DestroyMesh(mesh);
+        return status;
+    }
     return YMIR_SOA_OK;
 }
 
@@ -1653,6 +2009,14 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_remove_body(ymir_box3d_soa_world* w
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
+    if (!ymir_soa_is_anchor(world->kind[lane]))
+    {
+        int32_t retire_status = ymir_soa_ensure_retired_capacity(world);
+        if (retire_status != YMIR_SOA_OK)
+        {
+            return retire_status;
+        }
+    }
     uint32_t patches = 0;
     float volume = 0.0f;
     if (world->particles != NULL)
@@ -1673,8 +2037,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_remove_body(ymir_box3d_soa_world* w
     b3ShapeId shape;
     if (!ymir_soa_is_anchor(world->kind[lane]) && b3Body_GetShapes(world->bodies[lane], &shape, 1) == 1)
     {
-        assert(world->retired_count < (uint32_t)world->capacity); // Debug: one step's removals fit; the step clears the table
-        world->retired_shapes[world->retired_count++] = (ymir_soa_retired_shape){shape, lane, world->stable_id[lane]};
+        ymir_soa_push_retired_shape(world, shape, lane, world->stable_id[lane]);
     }
     world->body_removed_pending[world->body_removed_pending_count++] = (ymir_box3d_soa_body_removed_fact){
         .lane = lane, .generation = generation, .stable_id = world->stable_id[lane], .wet_patches = patches, .wet_volume = volume};

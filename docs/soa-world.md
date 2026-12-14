@@ -1,14 +1,15 @@
 # Headless SoA world
 
 A headless 3D Box3D world with a structure-of-arrays state view, for Lodur and Bad Day Simulator.
-Box3D decides every physical outcome; Ymir creates bodies, steps the world and exposes state (`ymir_box3d_soa.c`, ABI 22).
+Box3D decides every physical outcome; Ymir creates bodies, steps the world and exposes state (`ymir_box3d_soa.c`, ABI 23).
 
 ## Contract
 
-- Native (ABI 22): `ymir_box3d_soa_create(capacity, joint_capacity, gravity, fact_capacity, hit_threshold, particle_capacities*) /
+- Native (ABI 23): `ymir_box3d_soa_create(capacity, joint_capacity, gravity, fact_capacity, hit_threshold, particle_capacities*) /
   create_particles / destroy_particles / create_distances / create_bends / create_sensors / take_wet(n, sensors, volumes, taken) / attach(n, desc*) / set_pinned(n, handles, pinned) / remove / set_material / free_slots /
-  add_body / add_static_heightfield / add_static_mesh / add_joint / step / get_view / get_facts / set_anchor_target / set_body_motion / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / cast_capsule_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; flags for angular locks and disabling contact recycling; position,
-  rotation, velocity, size, density, friction, restitution, rolling resistance, material id, parent, limb). `add_static_heightfield` (kind 6) and `add_static_mesh` (kind 7) create static terrain/mesh bodies whose native `b3HeightFieldData` / `b3MeshData` allocations are owned per body slot and destroyed after `b3DestroyBody` / `b3DestroyWorld` on `remove_body` / `destroy` (particle proxies treat both as `YMIR_PROXY_NONE`). Capacities are fixed at creation,
+  compile_heightfield / destroy_compiled_heightfield / compile_mesh / destroy_compiled_mesh /
+  add_body / add_static_heightfield / add_static_mesh / add_compiled_static_heightfield / add_compiled_static_mesh / swap_static_heightfield / swap_static_mesh / add_joint / step / get_view / get_facts / set_anchor_target / set_body_motion / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / cast_capsule_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; flags for angular locks and disabling contact recycling; position,
+  rotation, velocity, size, density, friction, restitution, rolling resistance, material id, parent, limb). `add_static_heightfield` (kind 6) and `add_static_mesh` (kind 7) create static terrain/mesh bodies whose native `b3HeightFieldData` / `b3MeshData` allocations are owned per body slot and destroyed after `b3DestroyBody` / `b3DestroyWorld` on `remove_body` / `destroy` (particle proxies treat both as `YMIR_PROXY_NONE`). `compile_heightfield` / `compile_mesh` build those BVHs thread-safely off-world into opaque `Box3DCompiledHeightField` / `Box3DCompiledMesh` handles; `add_compiled_static_*` consumes the handle only on `YMIR_SOA_OK` (leaving it intact on `YMIR_SOA_FULL`); `swap_static_*` replaces a live static heightfield/mesh shape in place without freeing the lane or emitting `body_removed`, retires the old shape for `End` touch attribution, updates the body transform and material, and bumps `body_generation[lane]`. Capacities are fixed at creation,
   so lane pointers never move.
 - Body lanes (`ymir_box3d_soa_view`): `stable_id`, `kind`, `parent` and `limb` (set at creation, not read by
   Box3D: the limb tree for the consumer), `size_0`, `size_1`, `size_2` (read-only shape size set at creation,
