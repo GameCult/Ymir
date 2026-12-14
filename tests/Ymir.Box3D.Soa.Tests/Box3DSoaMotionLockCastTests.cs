@@ -177,7 +177,7 @@ public sealed class Box3DSoaMotionLockCastTests
     [Fact]
     public void SetBodyMotion_updates_view_atomically_validates_inputs_and_preserves_step_continuity()
     {
-        Assert.Equal(22u, Box3DSoaNative.ymir_box3d_soa_get_abi_version());
+        Assert.Equal(23u, Box3DSoaNative.ymir_box3d_soa_get_abi_version());
 
         using var world = new Box3DSoaWorld(capacity: 4, gravityY: 0f);
         var floor = world.AddStaticBox(1, (0f, -1f, 0f), (10f, 0.5f, 10f));

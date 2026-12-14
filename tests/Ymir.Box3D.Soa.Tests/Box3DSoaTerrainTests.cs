@@ -305,4 +305,202 @@ public sealed class Box3DSoaTerrainTests
         Assert.Throws<InvalidOperationException>(() =>
             world.AddStaticMesh(12, (20f, 0f, 0f), vertices, indices)); // full
     }
+
+    [Fact]
+    public void Off_thread_8_way_compile_heightfield_and_mesh_matches_synchronous_add_bit_for_bit()
+    {
+        const int countX = 25;
+        const int countZ = 25;
+        var heights = BuildBowlHeights(countX, countZ, 1f, 1f, out var minH, out var maxH);
+        var (vertices, indices) = BuildBoxPrismMesh(hx: 2f, hy: 2f, hz: 2f);
+
+        const int workers = 8;
+        var compiledHfs = new Box3DCompiledHeightField[workers];
+        var compiledMeshes = new Box3DCompiledMesh[workers];
+
+        Parallel.For(0, workers, new ParallelOptions { MaxDegreeOfParallelism = workers }, i =>
+        {
+            compiledHfs[i] = Box3DSoaWorld.CompileHeightField(heights, countX, countZ, (1f, 1f, 1f), minH, maxH);
+            compiledMeshes[i] = Box3DSoaWorld.CompileMesh(vertices, indices);
+        });
+
+        try
+        {
+            using var syncWorld = new Box3DSoaWorld(capacity: 16, gravityY: -G);
+            using var asyncWorld = new Box3DSoaWorld(capacity: 16, gravityY: -G);
+
+            syncWorld.AddStaticHeightField(1001, (-12f, 2f, -12f), heights, countX, countZ, (1f, 1f, 1f), minH, maxH, friction: 0.35f, materialId: 7);
+            syncWorld.AddStaticMesh(1002, (10f, 2f, 0f), vertices, indices, friction: 0.45f, materialId: 9);
+            var syncSphere = syncWorld.AddSphere(2001, (3f, 14f, 0f), 0.5f, density: 1f, friction: 0.35f);
+            var syncBox = syncWorld.AddBox(2002, (10f, 8f, 0f), (0.4f, 0.4f, 0.4f), density: 1f, friction: 0.45f);
+
+            asyncWorld.AddStaticHeightField(1001, (-12f, 2f, -12f), compiledHfs[0], friction: 0.35f, materialId: 7);
+            asyncWorld.AddStaticMesh(1002, (10f, 2f, 0f), compiledMeshes[0], friction: 0.45f, materialId: 9);
+            var asyncSphere = asyncWorld.AddSphere(2001, (3f, 14f, 0f), 0.5f, density: 1f, friction: 0.35f);
+            var asyncBox = asyncWorld.AddBox(2002, (10f, 8f, 0f), (0.4f, 0.4f, 0.4f), density: 1f, friction: 0.45f);
+
+            Assert.True(compiledHfs[0].IsDisposed);
+            Assert.True(compiledMeshes[0].IsDisposed);
+            Assert.Throws<ObjectDisposedException>(() => asyncWorld.AddStaticHeightField(9991, (0f, 0f, 0f), compiledHfs[0]));
+            Assert.Throws<ObjectDisposedException>(() => asyncWorld.AddStaticMesh(9992, (0f, 0f, 0f), compiledMeshes[0]));
+
+            for (var step = 0; step < 180; step++)
+            {
+                syncWorld.Step(Dt);
+                asyncWorld.Step(Dt);
+            }
+
+            var sv = syncWorld.View;
+            var av = asyncWorld.View;
+            Assert.Equal(BitConverter.SingleToInt32Bits(sv.PositionX[syncSphere]), BitConverter.SingleToInt32Bits(av.PositionX[asyncSphere]));
+            Assert.Equal(BitConverter.SingleToInt32Bits(sv.PositionY[syncSphere]), BitConverter.SingleToInt32Bits(av.PositionY[asyncSphere]));
+            Assert.Equal(BitConverter.SingleToInt32Bits(sv.PositionZ[syncSphere]), BitConverter.SingleToInt32Bits(av.PositionZ[asyncSphere]));
+            Assert.Equal(BitConverter.SingleToInt32Bits(sv.PositionX[syncBox]), BitConverter.SingleToInt32Bits(av.PositionX[asyncBox]));
+            Assert.Equal(BitConverter.SingleToInt32Bits(sv.PositionY[syncBox]), BitConverter.SingleToInt32Bits(av.PositionY[asyncBox]));
+            Assert.Equal(BitConverter.SingleToInt32Bits(sv.PositionZ[syncBox]), BitConverter.SingleToInt32Bits(av.PositionZ[asyncBox]));
+
+            var syncRayHf = syncWorld.CastRayClosest((0f, 20f, 0f), (0f, -30f, 0f));
+            var asyncRayHf = asyncWorld.CastRayClosest((0f, 20f, 0f), (0f, -30f, 0f));
+            Assert.Equal(syncRayHf, asyncRayHf);
+
+            var syncRayMesh = syncWorld.CastRayClosest((10f, 20f, 0f), (0f, -30f, 0f));
+            var asyncRayMesh = asyncWorld.CastRayClosest((10f, 20f, 0f), (0f, -30f, 0f));
+            Assert.Equal(syncRayMesh, asyncRayMesh);
+        }
+        finally
+        {
+            for (var i = 0; i < workers; i++)
+            {
+                compiledHfs[i]?.Dispose();
+                compiledHfs[i]?.Dispose(); // idempotent double-dispose
+                compiledMeshes[i]?.Dispose();
+                compiledMeshes[i]?.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public void SwapStaticHeightField_and_SwapStaticMesh_preserve_lane_bump_generation_wake_bodies_and_emit_end_touch()
+    {
+        var flatLow = new float[9];
+        var flatHigh = Enumerable.Repeat(4f, 9).ToArray();
+        var (box2, idx2) = BuildBoxPrismMesh(hx: 2f, hy: 2f, hz: 2f);
+        var (box1, idx1) = BuildBoxPrismMesh(hx: 1f, hy: 1f, hz: 1f);
+
+        using var world = new Box3DSoaWorld(capacity: 4, gravityY: -G);
+        using var hf0 = Box3DSoaWorld.CompileHeightField(flatHigh, 3, 3, (2f, 1f, 2f), 0f, 4f);
+        using var mesh0 = Box3DSoaWorld.CompileMesh(box2, idx2);
+
+        var hfHandle = world.AddStaticHeightField(101, (-2f, 0f, -2f), hf0, friction: 0.5f, materialId: 1);
+        var meshHandle = world.AddStaticMesh(102, (10f, 2f, 0f), mesh0, friction: 0.5f, materialId: 2);
+        var sphereOnHf = world.AddSphere(201, (0f, 4.55f, 0f), 0.5f, density: 1f);
+        var sphereOnMesh = world.AddSphere(202, (10f, 4.55f, 0f), 0.5f, density: 1f);
+
+        Assert.Equal(0, world.FreeBodySlots);
+
+        for (var i = 0; i < 60; i++) world.Step(Dt);
+        Assert.True(world.View.ContactCount[hfHandle] >= 1);
+        Assert.True(world.View.ContactCount[meshHandle] >= 1);
+
+        // Swap both in place while world has 0 free slots: must succeed without freeing/reallocating lanes.
+        using var hf1 = Box3DSoaWorld.CompileHeightField(flatLow, 3, 3, (2f, 1f, 2f), 0f, 4f);
+        using var mesh1 = Box3DSoaWorld.CompileMesh(box1, idx1);
+        var hfSwapped = world.SwapStaticHeightField(hfHandle, (-2f, 0f, -2f), hf1, friction: 0.6f, materialId: 11);
+        var meshSwapped = world.SwapStaticMesh(meshHandle, (10f, 1f, 0f), mesh1, friction: 0.6f, materialId: 12);
+
+        Assert.Equal(hfHandle.Lane, hfSwapped.Lane);
+        Assert.Equal(hfHandle.Generation + 1u, hfSwapped.Generation);
+        Assert.Equal(meshHandle.Lane, meshSwapped.Lane);
+        Assert.Equal(meshHandle.Generation + 1u, meshSwapped.Generation);
+        Assert.Equal(0, world.FreeBodySlots);
+        Assert.Equal(11ul, world.View.MaterialId[hfSwapped]);
+        Assert.Equal(12ul, world.View.MaterialId[meshSwapped]);
+        Assert.Equal(1f, world.View.PositionY[meshSwapped]);
+
+        // Stale generation and mismatched kind must be refused without consuming the compiled handle.
+        using var extraHf = Box3DSoaWorld.CompileHeightField(flatLow, 3, 3, (2f, 1f, 2f), 0f, 4f);
+        Assert.Throws<InvalidOperationException>(() => world.SwapStaticHeightField(hfHandle, (-2f, 0f, -2f), extraHf));
+        Assert.Throws<InvalidOperationException>(() => world.SwapStaticHeightField(meshSwapped, (10f, 1f, 0f), extraHf));
+        Assert.False(extraHf.IsDisposed);
+
+        // Multiple swaps in one step must grow retired_shapes cleanly beyond initial capacity (4).
+        var curHf = hfSwapped;
+        for (var s = 0; s < 6; s++)
+        {
+            using var nextHf = Box3DSoaWorld.CompileHeightField(flatLow, 3, 3, (2f, 1f, 2f), 0f, 4f);
+            curHf = world.SwapStaticHeightField(curHf, (-2f, 0f, -2f), nextHf, friction: 0.6f, materialId: 11);
+        }
+
+        world.Step(Dt);
+        Assert.Empty(world.Facts.BodiesRemoved.ToArray());
+        Assert.Contains(world.Facts.End.ToArray(), e => e.StableIdA == 101ul || e.StableIdB == 101ul);
+        Assert.Contains(world.Facts.End.ToArray(), e => e.StableIdA == 102ul || e.StableIdB == 102ul);
+
+        // Both spheres fall onto the lowered surfaces after the swap.
+        for (var i = 0; i < 90; i++) world.Step(Dt);
+        Assert.True(world.View.PositionY[sphereOnHf] < 1.0f, $"sphere on swapped HF did not fall: y={world.View.PositionY[sphereOnHf]}");
+        Assert.True(world.View.PositionY[sphereOnMesh] < 3.0f, $"sphere on swapped mesh did not fall: y={world.View.PositionY[sphereOnMesh]}");
+    }
+
+    [Fact]
+    public void Full_world_leaves_compiled_handles_valid_for_retry_after_slot_freed()
+    {
+        var heights = new float[4];
+        var (vertices, indices) = BuildBoxPrismMesh(1f, 1f, 1f);
+
+        using var world = new Box3DSoaWorld(capacity: 1, gravityY: -G);
+        var blocker = world.AddStaticBox(1, (0f, -10f, 0f), (1f, 1f, 1f));
+
+        using var compiledHf = Box3DSoaWorld.CompileHeightField(heights, 2, 2, (1f, 1f, 1f), -1f, 1f);
+        using var compiledMesh = Box3DSoaWorld.CompileMesh(vertices, indices);
+
+        // World is full (YMIR_SOA_FULL): handles must stay intact.
+        Assert.Throws<InvalidOperationException>(() => world.AddStaticHeightField(2, (0f, 0f, 0f), compiledHf));
+        Assert.Throws<InvalidOperationException>(() => world.AddStaticMesh(3, (5f, 0f, 0f), compiledMesh));
+        Assert.False(compiledHf.IsDisposed);
+        Assert.False(compiledMesh.IsDisposed);
+
+        // Free the slot, advance one step so the tombstone is reusable, then attach compiledHf cleanly.
+        world.RemoveBody(blocker);
+        world.Step(Dt);
+        var attached = world.AddStaticHeightField(2, (0f, 0f, 0f), compiledHf);
+        Assert.True(compiledHf.IsDisposed);
+        Assert.Equal((uint)Box3DSoaKind.StaticHeightField, world.View.Kind[attached]);
+    }
+
+    [Fact]
+    public async Task Concurrent_Dispose_during_failing_AddStatic_never_reverts_IsDisposed_or_leaks()
+    {
+        var heights = new float[4];
+        var (vertices, indices) = BuildBoxPrismMesh(1f, 1f, 1f);
+
+        using var fullWorld = new Box3DSoaWorld(capacity: 1, gravityY: -G);
+        fullWorld.AddStaticBox(1, (0f, -10f, 0f), (1f, 1f, 1f));
+
+        int revertedToNotDisposed = 0;
+        for (int iter = 0; iter < 500; iter++)
+        {
+            var hf = Box3DSoaWorld.CompileHeightField(heights, 2, 2, (1f, 1f, 1f), -1f, 1f);
+            var mesh = Box3DSoaWorld.CompileMesh(vertices, indices);
+            using var start = new ManualResetEventSlim(false);
+
+            var disposeTask = Task.Run(() =>
+            {
+                start.Wait();
+                hf.Dispose();
+                mesh.Dispose();
+            });
+
+            start.Set();
+            try { fullWorld.AddStaticHeightField(2, (0f, 0f, 0f), hf); } catch (InvalidOperationException) { }
+            try { fullWorld.AddStaticMesh(3, (5f, 0f, 0f), mesh); } catch (InvalidOperationException) { }
+
+            await disposeTask;
+
+            if (!hf.IsDisposed) Interlocked.Increment(ref revertedToNotDisposed);
+            if (!mesh.IsDisposed) Interlocked.Increment(ref revertedToNotDisposed);
+        }
+
+        Assert.Equal(0, revertedToNotDisposed);
+    }
 }
