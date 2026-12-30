@@ -29,6 +29,6 @@ if(MINGW)
     set_property(TARGET ymir_box3d PROPERTY PREFIX "")
 endif()
 
-# The particle solver's bytes must not depend on whether the compiler fuses a multiply and an add.
-set_source_files_properties(ymir_particles.c PROPERTIES COMPILE_OPTIONS
+# Neither the SoA bridge nor the particle solver may depend on whether the compiler fuses a multiply and an add.
+target_compile_options(ymir_box3d PRIVATE
     "$<IF:$<C_COMPILER_ID:MSVC>,/fp:precise,-ffp-contract=off>")
