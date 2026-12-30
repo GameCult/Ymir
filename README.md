@@ -7,7 +7,7 @@ Box3D owns rigid-body integration, collision geometry, broadphase, joints, and c
 ## Entry Points
 
 - `src/Ymir.Box3D/Box3DSoaWorld.cs`: managed 3D SoA world (`Box3DSoaWorld`, `Box3DSoaView`, `Box3DSoaFacts`) exposing contiguous body, joint, particle, constraint, wet-patch, and sensor lanes read in place.
-- `native/Ymir.Box3D/ymir_box3d_soa.c` and `native/Ymir.Box3D/ymir_particles.c`: native SoA world (ABI 21) and PBD/SPH particle engine built into `ymir_box3d` (`ymir_box3d.dll` / `libymir_box3d.so` / `libymir_box3d.dylib`).
+- `native/Ymir.Box3D/ymir_box3d_soa.c` and `native/Ymir.Box3D/ymir_particles.c`: native SoA world (ABI 23) and PBD/SPH particle engine built into `ymir_box3d` (`ymir_box3d.dll` / `libymir_box3d.so` / `libymir_box3d.dylib`).
 - `tests/Ymir.Box3D.Soa.Tests/`: xUnit verification suite covering rigid dynamics, joints, grabs, contact facts, impulses, removals, particles, cloth/rope coupling, fluids, wet patches, and sensors.
 - `docs/soa-world.md`: SoA world contract, lane semantics, and measured bounds.
 - `docs/box3d-parity.md`: pinned Box3D fork provenance (`extern/box3d`) and observed upstream behavior.
