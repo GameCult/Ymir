@@ -261,4 +261,29 @@ public sealed unsafe class Box3DSoaWorldTests
         using (var world = new Box3DSoaWorld(capacity: 1, gravityX: 0f, gravityY: 0f, gravityZ: 0f)) Assert.Equal((0f, 0f, 0f), world.Gravity);
         using (var world = new Box3DSoaWorld(capacity: 1, gravityX: 1f, gravityY: -9.81f, gravityZ: 2f)) Assert.Equal((1f, -9.81f, 2f), world.Gravity);
     }
+
+    [Fact]
+    public void Static_box_rolling_resistance_stops_a_rolling_capsule_with_zero_own_resistance()
+    {
+        float RollAfter3s(float floorRolling)
+        {
+            using var world = new Box3DSoaWorld(capacity: 2, gravityY: -10f);
+            world.AddStaticBox(1, (0f, -0.5f, 0f), (20f, 0.5f, 20f), friction: 0.8f, rollingResistance: floorRolling);
+            var horiz = (0f, 0f, MathF.Sin(MathF.PI * 0.25f), MathF.Cos(MathF.PI * 0.25f));
+            var capsule = world.AddCapsule(2, (0f, 0.08f, 0f), 0.07f, 0.18f, 1000f, horiz, friction: 0.8f, rollingResistance: 0f);
+            world.SetBodyMotion(capsule, linearVelocity: (0f, 0f, 0.5f), angularVelocity: (8f, 0f, 0f));
+            for (var i = 0; i < 360; i++) world.Step(Dt, 4);
+            var v = world.View;
+            var lane = capsule.Lane;
+            return MathF.Sqrt(
+                v.AngularVelocityX[lane] * v.AngularVelocityX[lane] +
+                v.AngularVelocityY[lane] * v.AngularVelocityY[lane] +
+                v.AngularVelocityZ[lane] * v.AngularVelocityZ[lane]);
+        }
+
+        var baseline = RollAfter3s(0f);
+        var damped = RollAfter3s(0.1f);
+        Assert.True(baseline > 5f, $"expected zero rolling resistance baseline to keep rolling, got {baseline:F3} rad/s");
+        Assert.True(damped < 0.5f, $"expected floor rollingResistance=0.1 to stop capsule, got {damped:F3} rad/s");
+    }
 }
