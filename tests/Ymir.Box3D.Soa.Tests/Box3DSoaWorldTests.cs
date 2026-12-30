@@ -261,4 +261,34 @@ public sealed unsafe class Box3DSoaWorldTests
         using (var world = new Box3DSoaWorld(capacity: 1, gravityX: 0f, gravityY: 0f, gravityZ: 0f)) Assert.Equal((0f, 0f, 0f), world.Gravity);
         using (var world = new Box3DSoaWorld(capacity: 1, gravityX: 1f, gravityY: -9.81f, gravityZ: 2f)) Assert.Equal((1f, -9.81f, 2f), world.Gravity);
     }
+
+    [Fact]
+    public void Static_box_rolling_resistance_stops_a_rolling_capsule_while_default_zero_keeps_rolling()
+    {
+        static float RollFinalAngularSpeed(float groundRollingResistance)
+        {
+            using var world = new Box3DSoaWorld(capacity: 4);
+            world.AddStaticBox(1, (0f, -0.5f, 0f), (50f, 0.5f, 50f), friction: 0.8f, rollingResistance: groundRollingResistance);
+            var rotXAlongWorldX = (0f, 0f, MathF.Sin(MathF.PI / 4f), MathF.Cos(MathF.PI / 4f));
+            var capsule = world.AddCapsule(2, (0f, 0.06f, 0f), radius: 0.06f, halfLength: 0.2f, density: 1000f, rotation: rotXAlongWorldX, friction: 0.8f);
+            world.Step(Dt); // settle contact
+            world.SetBodyMotion(capsule, linearVelocity: (0f, 0f, 0.5f), angularVelocity: (8f, 0f, 0f));
+            Run(world, 180); // 3 s
+            var v = world.View;
+            return MathF.Sqrt(
+                v.AngularVelocityX[capsule] * v.AngularVelocityX[capsule] +
+                v.AngularVelocityY[capsule] * v.AngularVelocityY[capsule] +
+                v.AngularVelocityZ[capsule] * v.AngularVelocityZ[capsule]);
+        }
+
+        float withoutResistance = RollFinalAngularSpeed(0f);
+        float withResistance = RollFinalAngularSpeed(0.1f);
+        Assert.True(withoutResistance > 5f, $"default rollingResistance=0 should keep rolling, got |w|={withoutResistance}");
+        Assert.True(withResistance < 0.05f, $"rollingResistance=0.1f should stop rolling capsule, got |w|={withResistance}");
+
+        using var bad = new Box3DSoaWorld(capacity: 2);
+        Assert.Throws<InvalidOperationException>(() => bad.AddStaticBox(1, (0f, 0f, 0f), (1f, 1f, 1f), rollingResistance: -0.1f));
+        Assert.Throws<InvalidOperationException>(() => bad.AddStaticBox(1, (0f, 0f, 0f), (1f, 1f, 1f), rollingResistance: float.NaN));
+        Assert.Throws<InvalidOperationException>(() => bad.AddStaticBox(1, (0f, 0f, 0f), (1f, 1f, 1f), rollingResistance: float.PositiveInfinity));
+    }
 }

@@ -1366,9 +1366,9 @@ public sealed class Box3DSoaWorld : IDisposable
     /// <summary>Adds a static axis-aligned box centred at <paramref name="position"/>.</summary>
     public Box3DSoaBodyHandle AddStaticBox(
         ulong stableId, (float X, float Y, float Z) position, (float X, float Y, float Z) halfExtents,
-        float friction = 0.6f, float restitution = 0f, ulong materialId = 0) =>
+        float friction = 0.6f, float restitution = 0f, ulong materialId = 0, float rollingResistance = 0f) =>
         AddBody(Describe(Box3DSoaKind.StaticBox, stableId, position, default, halfExtents, 0f,
-            default, friction, restitution, -1, 0, 0f, materialId));
+            default, friction, restitution, -1, 0, rollingResistance, materialId));
 
     /// <summary>
     /// Thread-safely compiles a Box3D heightfield BVH off-thread without touching any <see cref="Box3DSoaWorld"/>.
