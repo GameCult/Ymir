@@ -246,4 +246,25 @@ public sealed partial class Box3DSoaFluidTests
         }
         throw new DirectoryNotFoundException("repo root");
     }
+
+    [Fact]
+    public void Particle_capacities_validate_negative_wets_and_allocate_for_wets_or_sensors_only()
+    {
+        Assert.Throws<InvalidOperationException>(() =>
+            new Box3DSoaWorld(4, particles: new Box3DSoaParticleCapacities(0, 0, 0, 0, 0, 0, Wets: -1)));
+
+        using (var wetsOnly = new Box3DSoaWorld(4, particles: new Box3DSoaParticleCapacities(0, 0, 0, 0, 0, 0, Wets: 2)))
+        {
+            Assert.Equal(2, wetsOnly.FreeWetSlots);
+        }
+
+        using (var sensorsOnly = new Box3DSoaWorld(4, particles: new Box3DSoaParticleCapacities(0, 0, 0, 0, 0, 0, Sensors: 3)))
+        {
+            Assert.Equal(3, sensorsOnly.FreeSensorSlots);
+            var body = sensorsOnly.AddStaticBox(1, (0f, 0f, 0f), (1f, 1f, 1f));
+            var handles = new Box3DSoaConstraintHandle[1];
+            sensorsOnly.CreateSensors([(body, (0f, 0f, 0f), 0.1f)], handles);
+            Assert.Equal(2, sensorsOnly.FreeSensorSlots);
+        }
+    }
 }
