@@ -1644,19 +1644,21 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_swap_static_heightfield(
 
     b3BodyId body = world->bodies[lane];
     b3ShapeId old_shape;
-    if (b3Body_GetShapes(body, &old_shape, 1) == 1)
-    {
-        ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
-        b3DestroyShape(old_shape, false);
-    }
+    int has_old_shape = (b3Body_GetShapes(body, &old_shape, 1) == 1);
 
-    b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
     b3ShapeDef shape_def = ymir_soa_static_shape_def(world->stable_id[lane], friction, restitution, material_id);
     b3ShapeId new_shape = b3CreateHeightFieldShape(body, &shape_def, (*compiled_io)->hf);
     if (B3_IS_NULL(new_shape))
     {
         return YMIR_SOA_INTERNAL_ERROR;
     }
+
+    if (has_old_shape)
+    {
+        ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
+        b3DestroyShape(old_shape, false);
+    }
+    b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
 
     if (world->heightfields[lane] != NULL)
     {
@@ -1700,19 +1702,21 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_swap_static_mesh(
 
     b3BodyId body = world->bodies[lane];
     b3ShapeId old_shape;
-    if (b3Body_GetShapes(body, &old_shape, 1) == 1)
-    {
-        ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
-        b3DestroyShape(old_shape, false);
-    }
+    int has_old_shape = (b3Body_GetShapes(body, &old_shape, 1) == 1);
 
-    b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
     b3ShapeDef shape_def = ymir_soa_static_shape_def(world->stable_id[lane], friction, restitution, material_id);
     b3ShapeId new_shape = b3CreateMeshShape(body, &shape_def, (*compiled_io)->mesh, (b3Vec3){1.0f, 1.0f, 1.0f});
     if (B3_IS_NULL(new_shape))
     {
         return YMIR_SOA_INTERNAL_ERROR;
     }
+
+    if (has_old_shape)
+    {
+        ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
+        b3DestroyShape(old_shape, false);
+    }
+    b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
 
     if (world->meshes[lane] != NULL)
     {
