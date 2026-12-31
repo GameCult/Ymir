@@ -179,6 +179,24 @@ public sealed unsafe class Box3DSoaWorldTests
     }
 
     [Fact]
+    public void Create_validates_wets_and_allocates_for_wets_or_sensors_only()
+    {
+        var exOnlyWets = Assert.Throws<InvalidOperationException>(
+            () => new Box3DSoaWorld(capacity: 2, particles: new Box3DSoaParticleCapacities(0, 0, 0, 0, 0, 0, Wets: -1)));
+        Assert.Contains("status 1", exOnlyWets.Message);
+
+        var exWithParticles = Assert.Throws<InvalidOperationException>(
+            () => new Box3DSoaWorld(capacity: 2, particles: new Box3DSoaParticleCapacities(4, 0, 0, 0, 0, 0, Wets: -1)));
+        Assert.Contains("status 1", exWithParticles.Message);
+
+        using var wetsOnly = new Box3DSoaWorld(capacity: 2, particles: new Box3DSoaParticleCapacities(0, 0, 0, 0, 0, 0, Wets: 3));
+        Assert.Equal(3, wetsOnly.FreeWetSlots);
+
+        using var sensorsOnly = new Box3DSoaWorld(capacity: 2, particles: new Box3DSoaParticleCapacities(0, 0, 0, 0, 0, 0, Sensors: 2));
+        Assert.Equal(2, sensorsOnly.FreeSensorSlots);
+    }
+
+    [Fact]
     public void A_disposed_world_refuses_use()
     {
         var world = Build();
