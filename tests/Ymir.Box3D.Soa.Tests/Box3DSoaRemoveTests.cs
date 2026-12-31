@@ -481,4 +481,81 @@ public sealed class Box3DSoaRemoveTests
         world.Step(Dt);
         Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
     }
+
+    private static Box3DSoaWorld TetherRouteWorld(
+        out Box3DSoaParticleHandle[] p,
+        out Box3DSoaConstraintHandle shortcut)
+    {
+        var w = new Box3DSoaWorld(4, gravityY: 0f,
+            particles: new Box3DSoaParticleCapacities(7, 8, 4, 4, 13, 2, 0, 0, 0));
+        var a = w.AddAnchor(1, (0f, 1f, 0f));
+        var b = w.AddAnchor(2, (0.2f, 1f, 0f));
+        p = new Box3DSoaParticleHandle[7];
+        w.CreateParticles(
+        [
+            new((0.0f, 1f, 0f), 0.02f, R), // p0: tether island A
+            new((0.2f, 1f, 0f), 0.02f, R), // p1: tether island B
+            new((0.1f, 1f, 0f), 0.02f, R), // p2: short bridge
+            new((0.0f, 2f, 0f), 0.02f, R), // p3: long route
+            new((0.05f, 2f, 0f), 0.02f, R), // p4: long route
+            new((0.15f, 2f, 0f), 0.02f, R), // p5: long route
+            new((0.2f, 2f, 0f), 0.02f, R), // p6: long route
+        ], p);
+        var d = new Box3DSoaConstraintHandle[7];
+        w.CreateDistances(
+        [
+            new(p[0], p[2], rest: 0.1f), // shortcut leg 1
+            new(p[2], p[1], rest: 0.1f), // shortcut leg 2
+            new(p[0], p[3], rest: 1.0f),
+            new(p[3], p[4], rest: 1.0f),
+            new(p[4], p[5], rest: 1.0f),
+            new(p[5], p[6], rest: 1.0f),
+            new(p[6], p[1], rest: 1.0f),
+        ], d);
+        shortcut = d[0];
+        w.Attach(Box3DSoaAttachKind.Body, p[0], a, (0f, 0f, 0f), tether: true);
+        w.Attach(Box3DSoaAttachKind.Body, p[1], b, (0f, 0f, 0f), tether: true);
+        // 5 non-tether particles (p2..p6, 2 island tethers each = 10) + pair route p0-p2-p1 (1 + 2 = 3) = 13 == tether_capacity.
+        Assert.Equal(13, w.View.TetherCount);
+        return w;
+    }
+
+    private static string FullParticleSnapshot(Box3DSoaWorld w)
+    {
+        var v = w.View;
+        return string.Join(",", v.ParticleLive.ToArray()) + "|" +
+               string.Join(",", v.ParticleGeneration.ToArray()) + "|" +
+               string.Join(",", v.ParticleComponent.ToArray()) + "|" +
+               string.Join(",", v.DistanceLive.ToArray()) + "|" +
+               string.Join(",", v.DistanceGeneration.ToArray()) + "|" +
+               string.Join(",", v.AttachmentKind.ToArray()) + "|" +
+               string.Join(",", v.AttachmentGeneration.ToArray()) + "|" +
+               string.Join(",", v.TetherAttachment.ToArray()) + "|" +
+               string.Join(",", v.TetherParticle.ToArray()) + "|" +
+               string.Join(",", v.TetherParent.ToArray()) + "|" +
+               string.Join(",", v.TetherEdge.ToArray()) + "|" +
+               w.View.TetherCount;
+    }
+
+    [Fact]
+    public void Removing_a_shortcut_distance_or_particle_that_overflows_tether_capacity_leaves_world_unchanged()
+    {
+        using (var w = TetherRouteWorld(out _, out var shortcut))
+        {
+            var before = FullParticleSnapshot(w);
+            var ex = Assert.Throws<InvalidOperationException>(() => w.Remove(shortcut));
+            Assert.Contains("status 3", ex.Message); // YMIR_PARTICLES_FULL
+            Assert.Equal(before, FullParticleSnapshot(w));
+            Run(w, 3);
+        }
+
+        using (var w = TetherRouteWorld(out var p, out _))
+        {
+            var before = FullParticleSnapshot(w);
+            var ex = Assert.Throws<InvalidOperationException>(() => w.DestroyParticles([p[2]]));
+            Assert.Contains("status 3", ex.Message); // YMIR_PARTICLES_FULL
+            Assert.Equal(before, FullParticleSnapshot(w));
+            Run(w, 3);
+        }
+    }
 }

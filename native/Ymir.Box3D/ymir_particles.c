@@ -742,7 +742,8 @@ enum
 {
     TOPO_FULL = 0,
     TOPO_ISOLATED = 1,
-    TOPO_PINNED = 2
+    TOPO_PINNED = 2,
+    TOPO_CHECK = 3
 };
 
 static int32_t rederive_topology(ymir_particles* p, int mode, const int32_t* lanes, int32_t n)
@@ -927,6 +928,10 @@ static int32_t rederive_topology(ymir_particles* p, int mode, const int32_t* lan
     if (need > p->tether_capacity)
     {
         return YMIR_PARTICLES_FULL;
+    }
+    if (mode == TOPO_CHECK)
+    {
+        return YMIR_PARTICLES_OK;
     }
     for (int32_t i = 0; i < np; ++i)
     {
@@ -1116,6 +1121,49 @@ int32_t ymir_particles_destroy_particles(ymir_particles* p, int32_t n, const ymi
         for (int32_t e = 0; e < p->distance_count && !held; ++e)
         {
             held = p->dist_live[e] && (p->dist_a[e] == i || p->dist_b[e] == i);
+        }
+    }
+    if (held)
+    {
+        for (int32_t k = 0; k < n; ++k)
+        {
+            p->particle_live[h[k].lane] = 0;
+        }
+        int32_t hidden_d = 0;
+        for (int32_t e = 0; e < p->distance_count; ++e)
+        {
+            if (p->dist_live[e] && (!p->particle_live[p->dist_a[e]] || !p->particle_live[p->dist_b[e]]))
+            {
+                p->dist_live[e] = 0;
+                p->lane_list[hidden_d++] = e;
+            }
+        }
+        for (int32_t a = 0; a < p->attachment_count; ++a)
+        {
+            if (p->att_kind[a] != YMIR_ATTACH_REMOVED && !p->particle_live[p->att_particle[a]])
+            {
+                p->att_kind[a] = YMIR_ATTACH_REMOVED;
+            }
+        }
+        int32_t status = rederive_topology(p, TOPO_CHECK, NULL, 0);
+        for (int32_t a = 0; a < p->attachment_count; ++a)
+        {
+            if (p->att_kind[a] == YMIR_ATTACH_REMOVED && p->att_particle[a] >= 0 && !p->particle_live[p->att_particle[a]])
+            {
+                p->att_kind[a] = p->att_body[a] >= 0 ? YMIR_ATTACH_BODY : YMIR_ATTACH_STATIC;
+            }
+        }
+        for (int32_t k = 0; k < hidden_d; ++k)
+        {
+            p->dist_live[p->lane_list[k]] = 1;
+        }
+        for (int32_t k = 0; k < n; ++k)
+        {
+            p->particle_live[h[k].lane] = 1;
+        }
+        if (status != YMIR_PARTICLES_OK)
+        {
+            return status;
         }
     }
     int32_t killed = 0;
@@ -1410,6 +1458,39 @@ int32_t ymir_particles_remove(ymir_particles* p, uint32_t type, int32_t n, const
         }
         rederive_wet(p); // patches change no graph: never through rederive_topology
         return YMIR_PARTICLES_OK;
+    }
+    if (type == YMIR_LANES_DISTANCE && n > 0)
+    {
+        for (int32_t k = 0; k < n; ++k)
+        {
+            p->dist_live[h[k].lane] = 0;
+        }
+        int32_t status = rederive_topology(p, TOPO_CHECK, NULL, 0);
+        for (int32_t k = 0; k < n; ++k)
+        {
+            p->dist_live[h[k].lane] = 1;
+        }
+        if (status != YMIR_PARTICLES_OK)
+        {
+            return status;
+        }
+    }
+    else if (type == YMIR_LANES_ATTACHMENT && n > 0)
+    {
+        for (int32_t k = 0; k < n; ++k)
+        {
+            p->att_kind[h[k].lane] = YMIR_ATTACH_REMOVED;
+        }
+        int32_t status = rederive_topology(p, TOPO_CHECK, NULL, 0);
+        for (int32_t k = 0; k < n; ++k)
+        {
+            int32_t a = h[k].lane;
+            p->att_kind[a] = p->att_body[a] >= 0 ? YMIR_ATTACH_BODY : YMIR_ATTACH_STATIC;
+        }
+        if (status != YMIR_PARTICLES_OK)
+        {
+            return status;
+        }
     }
     for (int32_t k = 0; k < n; ++k)
     {
