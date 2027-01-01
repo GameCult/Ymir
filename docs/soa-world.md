@@ -1,15 +1,15 @@
 # Headless SoA world
 
 A headless 3D Box3D world with a structure-of-arrays state view, for Lodur and Bad Day Simulator.
-Box3D decides every physical outcome; Ymir creates bodies, steps the world and exposes state (`ymir_box3d_soa.c`, ABI 23).
+Box3D decides every physical outcome; Ymir creates bodies, steps the world and exposes state (`ymir_box3d_soa.c`, ABI 24).
 
 ## Contract
 
-- Native (ABI 23): `ymir_box3d_soa_create(capacity, joint_capacity, gravity, fact_capacity, hit_threshold, particle_capacities*) /
+- Native (ABI 24): `ymir_box3d_soa_create(capacity, joint_capacity, gravity, fact_capacity, hit_threshold, particle_capacities*) /
   create_particles / destroy_particles / create_distances / create_bends / create_sensors / take_wet(n, sensors, volumes, taken) / attach(n, desc*) / set_pinned(n, handles, pinned) / remove / set_material / free_slots /
   compile_heightfield / destroy_compiled_heightfield / compile_mesh / destroy_compiled_mesh /
-  add_body / add_static_heightfield / add_static_mesh / add_compiled_static_heightfield / add_compiled_static_mesh / swap_static_heightfield / swap_static_mesh / add_joint / step / get_view / get_facts / set_anchor_target / set_body_motion / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / cast_capsule_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; flags for angular locks and disabling contact recycling; position,
-  rotation, velocity, size, density, friction, restitution, rolling resistance, material id, parent, limb). `add_static_heightfield` (kind 6) and `add_static_mesh` (kind 7) create static terrain/mesh bodies whose native `b3HeightFieldData` / `b3MeshData` allocations are owned per body slot and destroyed after `b3DestroyBody` / `b3DestroyWorld` on `remove_body` / `destroy` (particle proxies treat both as `YMIR_PROXY_NONE`). `compile_heightfield` / `compile_mesh` build those BVHs thread-safely off-world into opaque `Box3DCompiledHeightField` / `Box3DCompiledMesh` handles; `add_compiled_static_*` consumes the handle only on `YMIR_SOA_OK` (leaving it intact on `YMIR_SOA_FULL`); `swap_static_*` replaces a live static heightfield/mesh shape in place without freeing the lane or emitting `body_removed`, retires the old shape for `End` touch attribution, updates the body transform and material, and bumps `body_generation[lane]`. Capacities are fixed at creation,
+  add_body / add_static_heightfield / add_static_mesh / add_compiled_static_heightfield / add_compiled_static_mesh / swap_static_heightfield / swap_static_mesh / add_joint / step / get_view / get_facts / set_anchor_target / set_body_motion / set_body_filter / destroy_joint / set_joint_thresholds / remove_body / free_joint_slots / free_body_slots / apply_impulse / cast_ray_closest / cast_capsule_closest / destroy`. `add_body` takes one descriptor (sphere, capsule, box, static box, anchor; flags for angular locks, disabling contact recycling, and `IsSensor` on non-anchor shapes; position,
+  rotation, velocity, size, density, friction, restitution, rolling resistance, material id, parent, limb, and `ymir_box3d_soa_filter { category_bits, mask_bits, group_index, pad }`). `add_static_heightfield` (kind 6) and `add_static_mesh` (kind 7) create static terrain/mesh bodies whose native `b3HeightFieldData` / `b3MeshData` allocations are owned per body slot and destroyed after `b3DestroyBody` / `b3DestroyWorld` on `remove_body` / `destroy` (particle proxies treat both as `YMIR_PROXY_NONE`). `compile_heightfield` / `compile_mesh` build those BVHs thread-safely off-world into opaque `Box3DCompiledHeightField` / `Box3DCompiledMesh` handles; `add_compiled_static_*` consumes the handle only on `YMIR_SOA_OK` (leaving it intact on `YMIR_SOA_FULL`); `swap_static_*` replaces a live static heightfield/mesh shape in place without freeing the lane or emitting `body_removed`, retires the old shape for `End` touch attribution, updates the body transform and material, and bumps `body_generation[lane]`. Capacities are fixed at creation,
   so lane pointers never move.
 - Body lanes (`ymir_box3d_soa_view`): `stable_id`, `kind`, `parent` and `limb` (set at creation, not read by
   Box3D: the limb tree for the consumer), `size_0`, `size_1`, `size_2` (read-only shape size set at creation,
@@ -100,21 +100,23 @@ Box3D decides every physical outcome; Ymir creates bodies, steps the world and e
     removed lane until the next substep; a drop cannot settle on it (its proxy reads no shape). Box3D's own joint cascade in `b3DestroyBody` never runs: the joints are retired first.
   - `apply_impulse(lane, impulse, point)`: a one-shot world impulse (N s) at a world point; off the centre of mass it
     also spins the body. Dynamic bodies only (a static body or anchor is refused), non-finite input refused.
-  - `cast_ray_closest(origin, translation)` fills a `ymir_box3d_soa_ray_hit` {hit, lane, stable_id, point, normal,
-    fraction}: Box3D's closest hit along origin + t * translation, t in [0, 1], default filter; a miss is success with
-    `hit` 0 and every field 0; a non-finite or zero translation is refused. Anchors are never hit. A ray that starts
-    inside a shape skips that shape (Box3D's behaviour, it ignores initial overlap) and reports what lies beyond.
-  - `cast_capsule_closest(origin, radius, half_length, translation, ignore_lane, query_mask)` sweeps a vertical capsule
+  - `cast_ray_closest(origin, translation, ignore_lane, query_mask, category_bits, mask_bits)` fills a `ymir_box3d_soa_ray_hit` {hit, lane, stable_id, point, normal,
+    fraction}: Box3D's closest hit along origin + t * translation, t in [0, 1], filtered by `ignore_lane`, `query_mask` (`Static`, `Dynamic`, `Sensors`; `All` excludes `Sensors`), and symmetric `(category_bits, mask_bits)`; a miss is success with
+    `hit` 0 and every field 0; a non-finite or zero translation or invalid mask is refused. Anchors are never hit. A ray that starts
+    inside a shape skips that shape (`fraction == 0` is ignored) and reports what lies beyond.
+  - `cast_capsule_closest(origin, radius, half_length, translation, ignore_lane, query_mask, category_bits, mask_bits)` sweeps a vertical capsule
     (or sphere when `half_length == 0`) along origin + t * translation via `b3World_CastShape`, skipping `ignore_lane` and
-    filtering static vs dynamic/kinematic bodies by `query_mask`; `started_solid` records initial overlap (`fraction == 0`)
+    filtering static/dynamic/sensor bodies by `query_mask` and symmetric `(category_bits, mask_bits)`; `started_solid` records initial overlap (`fraction == 0`)
     while continuing to search distinct shapes. Because Box3D's `b3ShapeCastMesh` / `b3ShapeCastHeightField` aborts
     downstream triangles within the *same* `StaticMesh` or `StaticHeightField` on initial `fraction == 0` overlap
     (`StartedSolid = true, Hit = false`), character controllers casting near resting ground contact (`B3_LINEAR_SLOP = 5 mm`)
     must apply a small upward skin lift (`>= 0.02-0.04 m`) away from the resting surface before horizontal step sweeps.
+  - `set_body_filter(lane, generation, filter)` updates a live shaped body's `b3Filter` in place via `b3Shape_SetFilter(shape, b3f, true)` without recreating the body or resetting velocity.
+  - Sensor shapes (`Box3DSoaBodyFlags.IsSensor` on non-anchor shapes; `enableSensorEvents = true` on all non-anchor shapes) emit `Box3DSoaFacts.SensorBegin` / `SensorEnd` (`lane_a` = sensor, `lane_b` = visitor, attributing removed shapes via `retired_shapes`) and are skipped by particle proxies (`YMIR_PROXY_NONE`) and by `Box3DSoaQueryMask.All`.
   - `set_body_motion(lane, generation, mask, position, rotation, lin_vel, ang_vel)` atomically updates a live dynamic
     body's transform and/or velocities via `b3Body_SetTransform` / `SetLinearVelocity` / `SetAngularVelocity` and refreshes its SoA lanes.
-  - Managed: `AddAnchor`, `SetAnchorTarget`, `SetBodyMotion`, `AddMotorJoint`, `DestroyJoint`, `FreeJointSlots`, `FreeBodySlots`, `ApplyImpulse`, `CastRayClosest` (returns
-    `Box3DSoaRayHit`), `CastCapsuleClosest` (returns `Box3DSoaShapeCastHit`), `Box3DSoaBodyFlags`, `Box3DSoaQueryMask` on `Box3DSoaWorld`; refusals throw `InvalidOperationException`.
+  - Managed: `AddAnchor`, `SetAnchorTarget`, `SetBodyMotion`, `SetBodyFilter`, `AddMotorJoint`, `DestroyJoint`, `FreeJointSlots`, `FreeBodySlots`, `ApplyImpulse`, `CastRayClosest` (returns
+    `Box3DSoaRayHit`), `CastCapsuleClosest` (returns `Box3DSoaShapeCastHit`), `Box3DSoaBodyFlags`, `Box3DSoaQueryMask`, `Box3DSoaFilter`, `Box3DSoaQueryFilter` on `Box3DSoaWorld`; refusals throw `InvalidOperationException`.
 - State lanes change only inside `step`. Between steps a caller may read any state lane in place.
 - Managed (`src/Ymir.Box3D/Box3DSoaWorld.cs`, public: `Box3DSoaWorld`, `Box3DSoaView`, `Box3DSoaFacts`, `Box3DSoaKind`, `Box3DSoaJointKind`; the native structs and the view constructor stay internal): `Box3DSoaView` exposes each lane as a span over
   native memory (`ReadOnlySpan` for state, `Span` for write lanes). Spans are invalid after `Dispose`.

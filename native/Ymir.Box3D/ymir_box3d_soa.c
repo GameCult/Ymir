@@ -96,7 +96,7 @@ enum
     YMIR_SOA_JOINT_REMOVED = 4 // a retired joint's lane (destroy_joint): never accepted by add_joint
 };
 
-#define YMIR_SOA_ABI_VERSION 23u
+#define YMIR_SOA_ABI_VERSION 24u
 
 enum
 {
@@ -104,15 +104,27 @@ enum
     YMIR_SOA_BODY_LOCK_ANGULAR_Y          = 1u << 1,
     YMIR_SOA_BODY_LOCK_ANGULAR_Z          = 1u << 2,
     YMIR_SOA_BODY_DISABLE_CONTACT_RECYCLE = 1u << 3,
-    YMIR_SOA_BODY_ALL_FLAGS               = 0x0Fu
+    YMIR_SOA_BODY_IS_SENSOR               = 1u << 4,
+    YMIR_SOA_BODY_ALL_FLAGS               = 0x1Fu
 };
 
 enum
 {
     YMIR_SOA_QUERY_STATIC  = 1u << 0,
     YMIR_SOA_QUERY_DYNAMIC = 1u << 1,
-    YMIR_SOA_QUERY_ALL     = YMIR_SOA_QUERY_STATIC | YMIR_SOA_QUERY_DYNAMIC
+    YMIR_SOA_QUERY_SENSORS = 1u << 2,
+    YMIR_SOA_QUERY_ALL     = YMIR_SOA_QUERY_STATIC | YMIR_SOA_QUERY_DYNAMIC,
+    YMIR_SOA_QUERY_VALID   = YMIR_SOA_QUERY_STATIC | YMIR_SOA_QUERY_DYNAMIC | YMIR_SOA_QUERY_SENSORS
 };
+
+// Box3D collision filter (`b3Filter`): category bits, accepted mask bits, and collision group index.
+typedef struct ymir_box3d_soa_filter
+{
+    uint64_t category_bits;
+    uint64_t mask_bits;
+    int32_t group_index;
+    uint32_t pad;
+} ymir_box3d_soa_filter;
 
 // A body to create. `size` by kind: sphere {radius}, capsule {radius, half_length} (segment along
 // local Y), box and static box {half_x, half_y, half_z}. `parent` is the lane index of an earlier body
@@ -136,6 +148,7 @@ typedef struct ymir_box3d_soa_body_desc
     float restitution;
     float rolling_resistance; // Box3D's surface rolling resistance, >= 0; spheres and capsules roll without it
     uint64_t material_id; // the caller's surface material id: set as the shape's user material, echoed on hit facts
+    ymir_box3d_soa_filter filter;
 } ymir_box3d_soa_body_desc;
 
 // A joint between two bodies, given in world space at creation: the frame has its origin at `anchor`
@@ -480,6 +493,13 @@ typedef struct ymir_box3d_soa_facts
     uint32_t touching_count;
     uint32_t touching_dropped;
     const ymir_box3d_soa_touch_fact* touching;
+    // Sensor begin/end overlap facts for this step (lane_a = sensor, lane_b = visitor).
+    uint32_t sensor_begin_count;
+    uint32_t sensor_end_count;
+    uint32_t sensor_begin_dropped;
+    uint32_t sensor_end_dropped;
+    const ymir_box3d_soa_touch_fact* sensor_begin;
+    const ymir_box3d_soa_touch_fact* sensor_end;
 } ymir_box3d_soa_facts;
 
 // The closest hit of a ray. `hit` is 0 for a miss and every other field is then 0. `lane` and `stable_id` name
@@ -536,6 +556,7 @@ typedef struct ymir_box3d_soa_world
     float* mass;
     uint32_t* body_generation;
     uint64_t* body_removed_at; // step_count when the lane was removed; reusable once a step has passed
+    uint8_t* is_sensor;        // per-lane cache of shape_def.isSensor so particle proxy gather skips sensors without querying Box3D
     float* size; // 3 arrays of `capacity` floats, lane-major; written once in add_body
     float* lanes; // YMIR_SOA_BODY_FLOAT_LANES arrays of `capacity` floats, lane-major
     b3JointId* joints;
@@ -553,6 +574,8 @@ typedef struct ymir_box3d_soa_world
     ymir_box3d_soa_touch_fact* begin_facts;
     ymir_box3d_soa_touch_fact* end_facts;
     ymir_box3d_soa_touch_fact* touching_facts;
+    ymir_box3d_soa_touch_fact* sensor_begin_facts;
+    ymir_box3d_soa_touch_fact* sensor_end_facts;
     ymir_box3d_soa_hit_fact* hit_facts;
     ymir_box3d_soa_overload_fact* overload_facts; // `joint_capacity` entries
     ymir_box3d_soa_body_removed_fact* body_removed_facts; // `capacity` entries: what the last step published
@@ -748,6 +771,11 @@ YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_body_desc_size(void)
     return (uint32_t)sizeof(ymir_box3d_soa_body_desc);
 }
 
+YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_filter_size(void)
+{
+    return (uint32_t)sizeof(ymir_box3d_soa_filter);
+}
+
 YMIR_EXPORT uint32_t YMIR_CALL ymir_box3d_soa_get_joint_desc_size(void)
 {
     return (uint32_t)sizeof(ymir_box3d_soa_joint_desc);
@@ -812,6 +840,7 @@ static void ymir_soa_free(ymir_box3d_soa_world* world)
     free(world->mass);
     free(world->body_generation);
     free(world->body_removed_at);
+    free(world->is_sensor);
     free(world->size);
     free(world->lanes);
     free(world->joints);
@@ -827,6 +856,8 @@ static void ymir_soa_free(ymir_box3d_soa_world* world)
     free(world->begin_facts);
     free(world->end_facts);
     free(world->touching_facts);
+    free(world->sensor_begin_facts);
+    free(world->sensor_end_facts);
     free(world->hit_facts);
     free(world->overload_facts);
     free(world->body_removed_facts);
@@ -887,6 +918,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
     world->mass = (float*)calloc(n, sizeof(float));
     world->body_generation = (uint32_t*)calloc(n, sizeof(uint32_t));
     world->body_removed_at = (uint64_t*)calloc(n, sizeof(uint64_t));
+    world->is_sensor = (uint8_t*)calloc(n, sizeof(uint8_t));
     world->size = (float*)calloc(n * 3, sizeof(float));
     world->lanes = (float*)calloc(n * YMIR_SOA_BODY_FLOAT_LANES, sizeof(float));
     world->joints = (b3JointId*)calloc(m, sizeof(b3JointId));
@@ -903,6 +935,8 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
     world->begin_facts = (ymir_box3d_soa_touch_fact*)calloc((size_t)fact_capacity, sizeof(ymir_box3d_soa_touch_fact));
     world->end_facts = (ymir_box3d_soa_touch_fact*)calloc((size_t)fact_capacity, sizeof(ymir_box3d_soa_touch_fact));
     world->touching_facts = (ymir_box3d_soa_touch_fact*)calloc((size_t)fact_capacity, sizeof(ymir_box3d_soa_touch_fact));
+    world->sensor_begin_facts = (ymir_box3d_soa_touch_fact*)calloc((size_t)fact_capacity, sizeof(ymir_box3d_soa_touch_fact));
+    world->sensor_end_facts = (ymir_box3d_soa_touch_fact*)calloc((size_t)fact_capacity, sizeof(ymir_box3d_soa_touch_fact));
     world->hit_facts = (ymir_box3d_soa_hit_fact*)calloc((size_t)fact_capacity, sizeof(ymir_box3d_soa_hit_fact));
     world->overload_facts = (ymir_box3d_soa_overload_fact*)calloc(m, sizeof(ymir_box3d_soa_overload_fact));
     world->body_removed_facts = (ymir_box3d_soa_body_removed_fact*)calloc(n, sizeof(ymir_box3d_soa_body_removed_fact));
@@ -923,8 +957,9 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
             return YMIR_SOA_OUT_OF_MEMORY;
         }
     }
-    if (world->contact_count == NULL || world->material_id == NULL || world->mass == NULL || world->body_generation == NULL || world->body_removed_at == NULL || world->begin_facts == NULL ||
-        world->end_facts == NULL || world->touching_facts == NULL || world->hit_facts == NULL || world->overload_facts == NULL || world->contact_scratch == NULL ||
+    if (world->contact_count == NULL || world->material_id == NULL || world->mass == NULL || world->body_generation == NULL || world->body_removed_at == NULL || world->is_sensor == NULL ||
+        world->begin_facts == NULL || world->end_facts == NULL || world->touching_facts == NULL || world->sensor_begin_facts == NULL || world->sensor_end_facts == NULL ||
+        world->hit_facts == NULL || world->overload_facts == NULL || world->contact_scratch == NULL ||
         world->body_removed_facts == NULL || world->body_removed_pending == NULL || world->joint_removed_facts == NULL ||
         world->joint_removed_pending == NULL || world->retired_shapes == NULL ||
         world->bodies == NULL || world->heightfields == NULL || world->meshes == NULL || world->stable_id == NULL || world->kind == NULL || world->parent == NULL ||
@@ -1025,6 +1060,10 @@ static int32_t ymir_soa_check_body(const ymir_box3d_soa_world* world, const ymir
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
+    if (ymir_soa_is_anchor(d->kind) && (d->flags & YMIR_SOA_BODY_IS_SENSOR) != 0u)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
     if (ymir_soa_is_dynamic(d->kind) && d->density <= 0.0f)
     {
         return YMIR_SOA_INVALID_ARGUMENT;
@@ -1089,6 +1128,7 @@ static b3ShapeDef ymir_soa_static_shape_def(
     shape_def.userData = (void*)(uintptr_t)stable_id;
     shape_def.enableContactEvents = true; // off by default in Box3D
     shape_def.enableHitEvents = true;
+    shape_def.enableSensorEvents = true;
     shape_def.baseMaterial.userMaterialId = material_id;
     shape_def.baseMaterial.friction = friction;
     shape_def.baseMaterial.restitution = restitution;
@@ -1113,6 +1153,7 @@ static void ymir_soa_commit_static_slot(
     world->contact_count[slot] = 0;
     world->material_id[slot] = material_id;
     world->mass[slot] = 0.0f;
+    world->is_sensor[slot] = 0u;
     for (int k = 0; k < 3; k++)
     {
         world->size[(size_t)k * (size_t)world->capacity + (size_t)slot] = 0.0f;
@@ -1169,6 +1210,13 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
         shape_def.userData = (void*)(uintptr_t)d->stable_id;
         shape_def.enableContactEvents = true; // off by default in Box3D
         shape_def.enableHitEvents = true;
+        shape_def.enableSensorEvents = true;
+        shape_def.isSensor = (d->flags & YMIR_SOA_BODY_IS_SENSOR) != 0u;
+        shape_def.filter = (b3Filter){
+            .categoryBits = d->filter.category_bits,
+            .maskBits = d->filter.mask_bits,
+            .groupIndex = d->filter.group_index,
+        };
         shape_def.baseMaterial.userMaterialId = d->material_id;
         if (ymir_soa_is_dynamic(d->kind))
         {
@@ -1214,6 +1262,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
     world->contact_count[i] = 0;
     world->material_id[i] = ymir_soa_is_anchor(d->kind) ? 0 : d->material_id;
     world->mass[i] = ymir_soa_is_dynamic(d->kind) ? b3Body_GetMass(body) : 0.0f; // the shapes exist above, so Box3D's mass is final
+    world->is_sensor[i] = (!ymir_soa_is_anchor(d->kind) && (d->flags & YMIR_SOA_BODY_IS_SENSOR) != 0u) ? 1u : 0u;
     /* Publish only the components the kind uses; unused ones read 0 whatever the caller passed. */
     int used = ymir_soa_is_anchor(d->kind) ? 0 : d->kind == YMIR_SOA_KIND_SPHERE ? 1 : d->kind == YMIR_SOA_KIND_CAPSULE ? 2 : 3;
     for (int k = 0; k < 3; k++)
@@ -1644,14 +1693,17 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_swap_static_heightfield(
 
     b3BodyId body = world->bodies[lane];
     b3ShapeId old_shape;
+    b3Filter preserved_filter = b3DefaultFilter();
     if (b3Body_GetShapes(body, &old_shape, 1) == 1)
     {
+        preserved_filter = b3Shape_GetFilter(old_shape);
         ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
         b3DestroyShape(old_shape, false);
     }
 
     b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
     b3ShapeDef shape_def = ymir_soa_static_shape_def(world->stable_id[lane], friction, restitution, material_id);
+    shape_def.filter = preserved_filter;
     b3ShapeId new_shape = b3CreateHeightFieldShape(body, &shape_def, (*compiled_io)->hf);
     if (B3_IS_NULL(new_shape))
     {
@@ -1700,14 +1752,17 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_swap_static_mesh(
 
     b3BodyId body = world->bodies[lane];
     b3ShapeId old_shape;
+    b3Filter preserved_filter = b3DefaultFilter();
     if (b3Body_GetShapes(body, &old_shape, 1) == 1)
     {
+        preserved_filter = b3Shape_GetFilter(old_shape);
         ymir_soa_push_retired_shape(world, old_shape, lane, world->stable_id[lane]);
         b3DestroyShape(old_shape, false);
     }
 
     b3Body_SetTransform(body, (b3Vec3){origin_x, origin_y, origin_z}, b3Quat_identity);
     b3ShapeDef shape_def = ymir_soa_static_shape_def(world->stable_id[lane], friction, restitution, material_id);
+    shape_def.filter = preserved_filter;
     b3ShapeId new_shape = b3CreateMeshShape(body, &shape_def, (*compiled_io)->mesh, (b3Vec3){1.0f, 1.0f, 1.0f});
     if (B3_IS_NULL(new_shape))
     {
@@ -2060,6 +2115,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_remove_body(ymir_box3d_soa_world* w
     world->contact_count[lane] = 0;
     world->material_id[lane] = 0;
     world->mass[lane] = 0.0f;
+    world->is_sensor[lane] = 0u;
     world->body_removed_at[lane] = world->step_count;
     world->body_generation[lane] += 1;
     for (int k = 0; k < 3; ++k)
@@ -2202,6 +2258,8 @@ static void ymir_soa_collect_facts(ymir_box3d_soa_world* world)
     ymir_box3d_soa_facts* f = &world->facts;
     f->begin_count = f->end_count = f->hit_count = 0;
     f->begin_dropped = f->end_dropped = f->hit_dropped = 0;
+    f->sensor_begin_count = f->sensor_end_count = 0;
+    f->sensor_begin_dropped = f->sensor_end_dropped = 0;
     f->overload_count = 0;
     f->body_removed_count = world->body_removed_pending_count;
     f->joint_removed_count = world->joint_removed_pending_count;
@@ -2254,6 +2312,17 @@ static void ymir_soa_collect_facts(ymir_box3d_soa_world* world)
             .material_a = e->userMaterialIdA,
             .material_b = e->userMaterialIdB,
         };
+    }
+    b3SensorEvents sensor_events = b3World_GetSensorEvents(world->world_id);
+    for (int i = 0; i < sensor_events.beginCount; ++i)
+    {
+        const b3SensorBeginTouchEvent* e = sensor_events.beginEvents + i;
+        ymir_soa_touch_fact(world, world->sensor_begin_facts, &f->sensor_begin_count, &f->sensor_begin_dropped, e->sensorShapeId, e->visitorShapeId);
+    }
+    for (int i = 0; i < sensor_events.endCount; ++i)
+    {
+        const b3SensorEndTouchEvent* e = sensor_events.endEvents + i;
+        ymir_soa_touch_fact(world, world->sensor_end_facts, &f->sensor_end_count, &f->sensor_end_dropped, e->sensorShapeId, e->visitorShapeId);
     }
 }
 
@@ -2324,7 +2393,8 @@ static void ymir_soa_gather_proxies(ymir_box3d_soa_world* world)
         b3Vec3 v = b3Body_GetLinearVelocity(body);
         b3Vec3 w = b3Body_GetAngularVelocity(body);
         memset(b, 0, sizeof(*b));
-        b->shape = kind == YMIR_SOA_KIND_SPHERE                                       ? YMIR_PROXY_SPHERE
+        b->shape = world->is_sensor[i] != 0u                                          ? YMIR_PROXY_NONE
+                   : kind == YMIR_SOA_KIND_SPHERE                                     ? YMIR_PROXY_SPHERE
                    : kind == YMIR_SOA_KIND_CAPSULE                                    ? YMIR_PROXY_CAPSULE
                    : (kind == YMIR_SOA_KIND_STATIC_BOX || kind == YMIR_SOA_KIND_BOX) ? YMIR_PROXY_BOX
                                                                                       : YMIR_PROXY_NONE;
@@ -2511,35 +2581,146 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_apply_impulse(
     return YMIR_SOA_OK;
 }
 
-// The closest shape along origin + t * translation, t in [0, 1], with Box3D's default filter. A miss is a
-// success with `hit` 0. Refuses a non-finite or zero-length translation.
+// Updates the collision filter on a live, shaped body without recreating it or resetting velocity.
+YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_set_body_filter(
+    ymir_box3d_soa_world* world, int32_t lane, uint32_t generation, const ymir_box3d_soa_filter* filter)
+{
+    if (world == NULL || filter == NULL || lane < 0 || lane >= world->count ||
+        world->kind[lane] == YMIR_SOA_KIND_REMOVED ||
+        ymir_soa_is_anchor(world->kind[lane]) ||
+        world->body_generation[lane] != generation)
+    {
+        return YMIR_SOA_INVALID_ARGUMENT;
+    }
+    b3ShapeId shape;
+    if (b3Body_GetShapes(world->bodies[lane], &shape, 1) != 1)
+    {
+        return YMIR_SOA_INTERNAL_ERROR;
+    }
+    b3Filter b3f = {
+        .categoryBits = filter->category_bits,
+        .maskBits = filter->mask_bits,
+        .groupIndex = filter->group_index,
+    };
+    b3Shape_SetFilter(shape, b3f, true);
+    return YMIR_SOA_OK;
+}
+
+static int ymir_soa_query_accepts_shape(b3ShapeId shape, int32_t ignore_lane, uint32_t query_mask)
+{
+    int32_t lane = ymir_soa_shape_lane(shape);
+    if (lane == ignore_lane)
+    {
+        return 0;
+    }
+    if (b3Shape_IsSensor(shape))
+    {
+        return (query_mask & YMIR_SOA_QUERY_SENSORS) != 0u;
+    }
+    b3BodyType bt = b3Body_GetType(b3Shape_GetBody(shape));
+    if (bt == b3_staticBody)
+    {
+        return (query_mask & YMIR_SOA_QUERY_STATIC) != 0u;
+    }
+    return (query_mask & YMIR_SOA_QUERY_DYNAMIC) != 0u;
+}
+
+typedef struct ymir_soa_ray_cast_ctx
+{
+    int32_t ignore_lane;
+    uint32_t query_mask;
+    float closest_fraction;
+    b3Pos closest_point;
+    b3Vec3 closest_normal;
+    b3ShapeId closest_shape;
+    int32_t closest_lane;
+    int32_t hit;
+} ymir_soa_ray_cast_ctx;
+
+static float ymir_soa_ray_cast_callback(
+    b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fraction, uint64_t userMaterialId,
+    int triangleIndex, int childIndex, void* context)
+{
+    (void)userMaterialId;
+    (void)triangleIndex;
+    (void)childIndex;
+    ymir_soa_ray_cast_ctx* ctx = (ymir_soa_ray_cast_ctx*)context;
+    if (!ymir_soa_query_accepts_shape(shapeId, ctx->ignore_lane, ctx->query_mask))
+    {
+        return -1.0f;
+    }
+    // Ignore initial overlap, matching Box3D's b3RayCastClosestFcn.
+    if (fraction == 0.0f)
+    {
+        return -1.0f;
+    }
+    if (!ctx->hit || fraction < ctx->closest_fraction)
+    {
+        ctx->closest_fraction = fraction;
+        ctx->closest_point = point;
+        ctx->closest_normal = normal;
+        ctx->closest_shape = shapeId;
+        ctx->closest_lane = ymir_soa_shape_lane(shapeId);
+        ctx->hit = 1;
+    }
+    return ctx->closest_fraction;
+}
+
+// The closest shape along origin + t * translation, t in [0, 1], filtered by ignore_lane, query_mask,
+// and symmetric query filter bits. A miss is a success with `hit` 0. Refuses a non-finite or zero-length
+// translation or an invalid query_mask.
 YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_cast_ray_closest(
-    const ymir_box3d_soa_world* world, const float* origin, const float* translation, ymir_box3d_soa_ray_hit* out)
+    const ymir_box3d_soa_world* world,
+    const float* origin,
+    const float* translation,
+    int32_t ignore_lane,
+    uint32_t query_mask,
+    uint64_t category_bits,
+    uint64_t mask_bits,
+    ymir_box3d_soa_ray_hit* out)
 {
     if (world == NULL || origin == NULL || translation == NULL || out == NULL || !ymir_soa_finite3(origin) ||
-        !ymir_soa_finite3(translation) ||
+        !ymir_soa_finite3(translation) || query_mask == 0u || (query_mask & ~YMIR_SOA_QUERY_VALID) != 0u ||
         translation[0] * translation[0] + translation[1] * translation[1] + translation[2] * translation[2] <= 0.0f)
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
     memset(out, 0, sizeof(*out));
-    b3RayResult r = b3World_CastRayClosest(
-        world->world_id, (b3Pos){origin[0], origin[1], origin[2]},
-        (b3Vec3){translation[0], translation[1], translation[2]}, b3DefaultQueryFilter());
-    if (!r.hit)
+    ymir_soa_ray_cast_ctx ctx = {
+        .ignore_lane = ignore_lane,
+        .query_mask = query_mask,
+        .closest_fraction = 1.0f,
+        .closest_shape = b3_nullShapeId,
+        .closest_lane = -1,
+        .hit = 0,
+    };
+    b3QueryFilter qf = {
+        .categoryBits = category_bits,
+        .maskBits = mask_bits,
+        .id = 0,
+        .name = NULL,
+    };
+    b3World_CastRay(
+        world->world_id,
+        (b3Pos){origin[0], origin[1], origin[2]},
+        (b3Vec3){translation[0], translation[1], translation[2]},
+        qf,
+        ymir_soa_ray_cast_callback,
+        &ctx);
+    if (!ctx.hit)
     {
         return YMIR_SOA_OK;
     }
     out->hit = 1;
-    out->lane = ymir_soa_shape_lane(r.shapeId);
-    out->stable_id = (uint64_t)(uintptr_t)b3Shape_GetUserData(r.shapeId);
-    out->point[0] = (float)r.point.x;
-    out->point[1] = (float)r.point.y;
-    out->point[2] = (float)r.point.z;
-    out->normal[0] = r.normal.x;
-    out->normal[1] = r.normal.y;
-    out->normal[2] = r.normal.z;
-    out->fraction = r.fraction;
+    out->lane = ctx.closest_lane;
+    out->stable_id = (uint64_t)(uintptr_t)b3Shape_GetUserData(ctx.closest_shape);
+    out->point[0] = (float)ctx.closest_point.x;
+    out->point[1] = (float)ctx.closest_point.y;
+    out->point[2] = (float)ctx.closest_point.z;
+    out->normal[0] = ctx.closest_normal.x;
+    out->normal[1] = ctx.closest_normal.y;
+    out->normal[2] = ctx.closest_normal.z;
+    out->fraction = ctx.closest_fraction;
     return YMIR_SOA_OK;
 }
 
@@ -2564,25 +2745,9 @@ static float ymir_soa_shape_cast_callback(
     (void)triangleIndex;
     (void)childIndex;
     ymir_soa_shape_cast_ctx* ctx = (ymir_soa_shape_cast_ctx*)context;
-    int32_t hit_lane = ymir_soa_shape_lane(shapeId);
-    if (hit_lane == ctx->ignore_lane)
+    if (!ymir_soa_query_accepts_shape(shapeId, ctx->ignore_lane, ctx->query_mask))
     {
         return -1.0f;
-    }
-    b3BodyType bt = b3Body_GetType(b3Shape_GetBody(shapeId));
-    if (bt == b3_staticBody)
-    {
-        if ((ctx->query_mask & YMIR_SOA_QUERY_STATIC) == 0u)
-        {
-            return -1.0f;
-        }
-    }
-    else
-    {
-        if ((ctx->query_mask & YMIR_SOA_QUERY_DYNAMIC) == 0u)
-        {
-            return -1.0f;
-        }
     }
     if (fraction == 0.0f)
     {
@@ -2595,14 +2760,15 @@ static float ymir_soa_shape_cast_callback(
         ctx->closest_point = point;
         ctx->closest_normal = normal;
         ctx->closest_shape = shapeId;
-        ctx->closest_lane = hit_lane;
+        ctx->closest_lane = ymir_soa_shape_lane(shapeId);
         ctx->hit = 1;
     }
     return ctx->closest_fraction;
 }
 
 // Sweeps a vertical capsule (or sphere when half_length == 0) along origin + t * translation, t in [0, 1].
-// Ignores `ignore_lane`, filters static vs dynamic/kinematic via `query_mask`, and reports initial overlap in `started_solid`.
+// Ignores `ignore_lane`, filters static vs dynamic/kinematic/sensor via `query_mask` and symmetric filter bits,
+// and reports initial overlap in `started_solid`.
 YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_cast_capsule_closest(
     const ymir_box3d_soa_world* world,
     const float* origin,
@@ -2611,13 +2777,15 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_cast_capsule_closest(
     const float* translation,
     int32_t ignore_lane,
     uint32_t query_mask,
+    uint64_t category_bits,
+    uint64_t mask_bits,
     ymir_box3d_soa_shape_cast_hit* out)
 {
     if (world == NULL || origin == NULL || translation == NULL || out == NULL ||
         !ymir_soa_finite3(origin) || !ymir_soa_finite3(translation) ||
         !ymir_soa_finite(radius) || radius <= 0.0f ||
         !ymir_soa_finite(half_length) || half_length < 0.0f ||
-        query_mask == 0u || (query_mask & ~YMIR_SOA_QUERY_ALL) != 0u ||
+        query_mask == 0u || (query_mask & ~YMIR_SOA_QUERY_VALID) != 0u ||
         translation[0] * translation[0] + translation[1] * translation[1] + translation[2] * translation[2] <= 0.0f)
     {
         return YMIR_SOA_INVALID_ARGUMENT;
@@ -2634,12 +2802,18 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_cast_capsule_closest(
         .hit = 0,
         .started_solid = 0,
     };
+    b3QueryFilter qf = {
+        .categoryBits = category_bits,
+        .maskBits = mask_bits,
+        .id = 0,
+        .name = NULL,
+    };
     b3World_CastShape(
         world->world_id,
         (b3Pos){origin[0], origin[1], origin[2]},
         &proxy,
         (b3Vec3){translation[0], translation[1], translation[2]},
-        b3DefaultQueryFilter(),
+        qf,
         ymir_soa_shape_cast_callback,
         &ctx);
     out->started_solid = ctx.started_solid;
@@ -3087,6 +3261,8 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_get_facts(const ymir_box3d_soa_worl
     facts->begin = world->begin_facts;
     facts->end = world->end_facts;
     facts->touching = world->touching_facts;
+    facts->sensor_begin = world->sensor_begin_facts;
+    facts->sensor_end = world->sensor_end_facts;
     facts->hit = world->hit_facts;
     facts->overload = world->overload_facts;
     facts->body_removed = world->body_removed_facts;

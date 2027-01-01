@@ -40,7 +40,9 @@ public enum Box3DSoaBodyFlags : uint
     LockAngularX = 1u << 0,
     LockAngularY = 1u << 1,
     LockAngularZ = 1u << 2,
-    DisableContactRecycling = 1u << 3
+    DisableContactRecycling = 1u << 3,
+    /// <summary>Creates a Box3D sensor shape (overlap begin/end facts, no solid collision response). Refused on <see cref="Box3DSoaKind.Anchor"/>.</summary>
+    IsSensor = 1u << 4
 }
 
 [Flags]
@@ -48,7 +50,37 @@ public enum Box3DSoaQueryMask : uint
 {
     Static = 1u << 0,
     Dynamic = 1u << 1,
+    Sensors = 1u << 2,
     All = Static | Dynamic
+}
+
+/// <summary>Native layout of <c>ymir_box3d_soa_filter</c>: collision category bits, accepted mask bits, and group index.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public readonly record struct Box3DSoaFilter
+{
+    public ulong CategoryBits { get; init; }
+    public ulong MaskBits { get; init; }
+    public int GroupIndex { get; init; }
+    private readonly uint _pad;
+
+    public Box3DSoaFilter(ulong categoryBits, ulong maskBits, int groupIndex = 0)
+    {
+        CategoryBits = categoryBits;
+        MaskBits = maskBits;
+        GroupIndex = groupIndex;
+        _pad = 0;
+    }
+
+    public static Box3DSoaFilter Default => new(ulong.MaxValue, ulong.MaxValue, 0);
+    public static Box3DSoaFilter None => new(0, 0, 0);
+    public static Box3DSoaFilter Layer(ulong bits, int groupIndex = 0) => new(bits, bits, groupIndex);
+}
+
+/// <summary>Symmetric query filter for ray and shape casts: query <see cref="CategoryBits"/> vs shape <c>MaskBits</c> and shape <c>CategoryBits</c> vs query <see cref="MaskBits"/>.</summary>
+public readonly record struct Box3DSoaQueryFilter(ulong CategoryBits, ulong MaskBits)
+{
+    public static Box3DSoaQueryFilter Default => new(ulong.MaxValue, ulong.MaxValue);
+    public static Box3DSoaQueryFilter Layer(ulong bits) => new(bits, bits);
 }
 
 /// <summary>Native layout of <c>ymir_box3d_soa_body_desc</c>.</summary>
@@ -66,6 +98,7 @@ internal struct Box3DSoaBodyDesc
     public float Size0, Size1, Size2;
     public float Density, Friction, Restitution, RollingResistance;
     public ulong MaterialId;
+    public Box3DSoaFilter Filter;
 }
 
 /// <summary>Native layout of <c>ymir_box3d_soa_joint_desc</c>.</summary>
@@ -495,6 +528,12 @@ internal unsafe struct Box3DSoaFactsNative
     public uint TouchingCount;
     public uint TouchingDropped;
     public Box3DSoaTouch* Touching;
+    public uint SensorBeginCount;
+    public uint SensorEndCount;
+    public uint SensorBeginDropped;
+    public uint SensorEndDropped;
+    public Box3DSoaTouch* SensorBegin;
+    public Box3DSoaTouch* SensorEnd;
 }
 
 /// <summary>A body removed by RemoveBody since the previous step, published by the next one. The lane and generation are the dead handle's;
@@ -560,7 +599,8 @@ public readonly struct Box3DSoaHit
 }
 
 /// <summary>Facts past <see cref="Box3DSoaWorld"/>'s fact capacity that the last step could not keep.</summary>
-public readonly record struct Box3DSoaDropped(uint Begin, uint End, uint Hit, uint Touching);
+public readonly record struct Box3DSoaDropped(
+    uint Begin, uint End, uint Hit, uint Touching, uint SensorBegin = 0, uint SensorEnd = 0);
 
 /// <summary>
 /// What Box3D reported for the step just taken, in Box3D's event order: spans over native buffers that
@@ -588,6 +628,10 @@ public readonly unsafe ref struct Box3DSoaFacts
     public ReadOnlySpan<Box3DSoaTouch> End => Facts(_f.End, _f.EndCount);
     /// <summary>Each pair of bodies touching after the step, once, <c>LaneA &lt; LaneB</c>, in lane then Box3D contact order: the read that fills <c>ContactCount</c>.</summary>
     public ReadOnlySpan<Box3DSoaTouch> Touching => Facts(_f.Touching, _f.TouchingCount);
+    /// <summary>Sensor overlap begin facts for the step (<c>LaneA</c> = sensor, <c>LaneB</c> = visitor).</summary>
+    public ReadOnlySpan<Box3DSoaTouch> SensorBegin => Facts(_f.SensorBegin, _f.SensorBeginCount);
+    /// <summary>Sensor overlap end facts for the step (<c>LaneA</c> = sensor, <c>LaneB</c> = visitor).</summary>
+    public ReadOnlySpan<Box3DSoaTouch> SensorEnd => Facts(_f.SensorEnd, _f.SensorEndCount);
     public ReadOnlySpan<Box3DSoaHit> Hit => Facts(_f.Hit, _f.HitCount);
     /// <summary>Joints that reached a force or torque threshold in the last step (at most once each), in Box3D's joint order.</summary>
     public ReadOnlySpan<Box3DSoaOverload> Overloads => Facts(_f.Overload, _f.OverloadCount);
@@ -595,7 +639,9 @@ public readonly unsafe ref struct Box3DSoaFacts
     public ReadOnlySpan<Box3DSoaBodyRemoved> BodiesRemoved => Facts(_f.BodyRemoved, _f.BodyRemovedCount);
     /// <summary>Joints retired since the previous step, in removal order: every DestroyJoint and every joint a RemoveBody took.</summary>
     public ReadOnlySpan<Box3DSoaJointRemoved> JointsRemoved => Facts(_f.JointRemoved, _f.JointRemovedCount);
-    public Box3DSoaDropped Dropped => new(_f.BeginDropped, _f.EndDropped, _f.HitDropped, _f.TouchingDropped);
+    public Box3DSoaDropped Dropped => new(
+        _f.BeginDropped, _f.EndDropped, _f.HitDropped, _f.TouchingDropped,
+        _f.SensorBeginDropped, _f.SensorEndDropped);
     public int Capacity => (int)_f.FactCapacity;
 }
 
@@ -614,6 +660,10 @@ internal static unsafe partial class Box3DSoaNative
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial uint ymir_box3d_soa_get_body_desc_size();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial uint ymir_box3d_soa_get_filter_size();
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -754,13 +804,19 @@ internal static unsafe partial class Box3DSoaNative
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial int ymir_box3d_soa_cast_ray_closest(nint world, float* origin, float* translation, out Box3DSoaRayHitNative hit);
+    internal static partial int ymir_box3d_soa_set_body_filter(nint world, int lane, uint generation, in Box3DSoaFilter filter);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int ymir_box3d_soa_cast_ray_closest(
+        nint world, float* origin, float* translation,
+        int ignoreLane, uint queryMask, ulong categoryBits, ulong maskBits, out Box3DSoaRayHitNative hit);
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int ymir_box3d_soa_cast_capsule_closest(
         nint world, float* origin, float radius, float halfLength, float* translation,
-        int ignoreLane, uint queryMask, out Box3DSoaShapeCastHitNative hit);
+        int ignoreLane, uint queryMask, ulong categoryBits, ulong maskBits, out Box3DSoaShapeCastHitNative hit);
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -1261,7 +1317,7 @@ public sealed class Box3DCompiledMesh : IDisposable
 
 public sealed class Box3DSoaWorld : IDisposable
 {
-    private const uint ExpectedAbi = 23;
+    private const uint ExpectedAbi = 24;
     private static int s_abiVerified;
     private nint _handle;
 
@@ -1293,6 +1349,7 @@ public sealed class Box3DSoaWorld : IDisposable
         static uint Size(uint which) => Box3DSoaNative.ymir_box3d_soa_get_particle_desc_size(which);
         if (Box3DSoaNative.ymir_box3d_soa_get_view_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaViewNative>() ||
             Box3DSoaNative.ymir_box3d_soa_get_body_desc_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaBodyDesc>() ||
+            Box3DSoaNative.ymir_box3d_soa_get_filter_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaFilter>() ||
             Box3DSoaNative.ymir_box3d_soa_get_joint_desc_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaJointDesc>() ||
             Box3DSoaNative.ymir_box3d_soa_get_facts_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaFactsNative>() ||
             Box3DSoaNative.ymir_box3d_soa_get_touch_fact_size() != (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Box3DSoaTouch>() ||
@@ -1359,16 +1416,18 @@ public sealed class Box3DSoaWorld : IDisposable
     public Box3DSoaBodyHandle AddSphere(
         ulong stableId, (float X, float Y, float Z) position, float radius, float density,
         (float X, float Y, float Z) velocity = default, float friction = 0.6f, float restitution = 0f,
-        int parent = -1, int limb = 0, float rollingResistance = 0f, ulong materialId = 0) =>
+        int parent = -1, int limb = 0, float rollingResistance = 0f, ulong materialId = 0,
+        Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None, Box3DSoaFilter? filter = null) =>
         AddBody(Describe(Box3DSoaKind.Sphere, stableId, position, default, (radius, 0f, 0f), density,
-            velocity, friction, restitution, parent, limb, rollingResistance, materialId));
+            velocity, friction, restitution, parent, limb, rollingResistance, materialId, flags, filter));
 
     /// <summary>Adds a static axis-aligned box centred at <paramref name="position"/>.</summary>
     public Box3DSoaBodyHandle AddStaticBox(
         ulong stableId, (float X, float Y, float Z) position, (float X, float Y, float Z) halfExtents,
-        float friction = 0.6f, float restitution = 0f, ulong materialId = 0, float rollingResistance = 0f) =>
+        float friction = 0.6f, float restitution = 0f, ulong materialId = 0, float rollingResistance = 0f,
+        Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None, Box3DSoaFilter? filter = null) =>
         AddBody(Describe(Box3DSoaKind.StaticBox, stableId, position, default, halfExtents, 0f,
-            default, friction, restitution, -1, 0, rollingResistance, materialId));
+            default, friction, restitution, -1, 0, rollingResistance, materialId, flags, filter));
 
     /// <summary>
     /// Thread-safely compiles a Box3D heightfield BVH off-thread without touching any <see cref="Box3DSoaWorld"/>.
@@ -1595,17 +1654,18 @@ public sealed class Box3DSoaWorld : IDisposable
         ulong stableId, (float X, float Y, float Z) position, float radius, float halfLength, float density,
         (float X, float Y, float Z, float W) rotation = default, float friction = 0.6f, float restitution = 0f,
         int parent = -1, int limb = 0, float rollingResistance = 0f, ulong materialId = 0,
-        Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None) =>
+        Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None, Box3DSoaFilter? filter = null) =>
         AddBody(Describe(Box3DSoaKind.Capsule, stableId, position, rotation, (radius, halfLength, 0f), density,
-            default, friction, restitution, parent, limb, rollingResistance, materialId, flags));
+            default, friction, restitution, parent, limb, rollingResistance, materialId, flags, filter));
 
     /// <summary>Adds a dynamic box with the given half extents; rotation as for <see cref="AddCapsule"/>.</summary>
     public Box3DSoaBodyHandle AddBox(
         ulong stableId, (float X, float Y, float Z) position, (float X, float Y, float Z) halfExtents, float density,
         (float X, float Y, float Z, float W) rotation = default, float friction = 0.6f, float restitution = 0f,
-        int parent = -1, int limb = 0, ulong materialId = 0) =>
+        int parent = -1, int limb = 0, ulong materialId = 0,
+        Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None, Box3DSoaFilter? filter = null) =>
         AddBody(Describe(Box3DSoaKind.Box, stableId, position, rotation, halfExtents, density,
-            default, friction, restitution, parent, limb, 0f, materialId));
+            default, friction, restitution, parent, limb, 0f, materialId, flags, filter));
 
     /// <summary>
     /// Joins two bodies at a world-space <paramref name="anchor"/>. The joint frame's z axis is
@@ -1753,22 +1813,40 @@ public sealed class Box3DSoaWorld : IDisposable
     }
 
     /// <summary>
-    /// The closest shape along <paramref name="origin"/> + t * <paramref name="translation"/>, t in [0, 1], with Box3D's
-    /// default filter; anchors have no shape and are never hit. Throws for non-finite input or a zero translation.
+    /// Updates the collision filter on a live, shaped body in place without recreating it or resetting velocity.
+    /// Refuses stale handles, anchors, and removed lanes.
     /// </summary>
-    public unsafe Box3DSoaRayHit CastRayClosest((float X, float Y, float Z) origin, (float X, float Y, float Z) translation)
+    public void SetBodyFilter(Box3DSoaBodyHandle body, Box3DSoaFilter filter)
     {
         ObjectDisposedException.ThrowIf(_handle == 0, this);
+        Check(Box3DSoaNative.ymir_box3d_soa_set_body_filter(_handle, body.Lane, body.Generation, filter));
+    }
+
+    /// <summary>
+    /// The closest shape along <paramref name="origin"/> + t * <paramref name="translation"/>, t in [0, 1],
+    /// filtered by <paramref name="ignoreLane"/>, <paramref name="mask"/>, and symmetric <paramref name="filter"/>;
+    /// anchors have no shape and are never hit, and sensor shapes are hit only when <see cref="Box3DSoaQueryMask.Sensors"/> is set.
+    /// Throws for non-finite input, a zero translation, or an invalid mask.
+    /// </summary>
+    public unsafe Box3DSoaRayHit CastRayClosest(
+        (float X, float Y, float Z) origin,
+        (float X, float Y, float Z) translation,
+        int ignoreLane = -1,
+        Box3DSoaQueryMask mask = Box3DSoaQueryMask.All,
+        Box3DSoaQueryFilter? filter = null)
+    {
+        ObjectDisposedException.ThrowIf(_handle == 0, this);
+        var qf = filter ?? Box3DSoaQueryFilter.Default;
         var o = stackalloc float[] { origin.X, origin.Y, origin.Z };
         var t = stackalloc float[] { translation.X, translation.Y, translation.Z };
-        Check(Box3DSoaNative.ymir_box3d_soa_cast_ray_closest(_handle, o, t, out var h));
+        Check(Box3DSoaNative.ymir_box3d_soa_cast_ray_closest(_handle, o, t, ignoreLane, (uint)mask, qf.CategoryBits, qf.MaskBits, out var h));
         return new Box3DSoaRayHit(h.Hit != 0, h.Lane, h.StableId, (h.PointX, h.PointY, h.PointZ), (h.NormalX, h.NormalY, h.NormalZ), h.Fraction);
     }
 
     /// <summary>
     /// Sweeps a vertical capsule (along local Y, centred at <paramref name="origin"/> with <paramref name="radius"/>
     /// and <paramref name="halfLength"/>; <c>halfLength == 0</c> sweeps a sphere) along <paramref name="translation"/>,
-    /// returning the closest hit matching <paramref name="mask"/> while ignoring <paramref name="ignoreLane"/>.
+    /// returning the closest hit matching <paramref name="mask"/> and symmetric <paramref name="filter"/> while ignoring <paramref name="ignoreLane"/>.
     /// Initial overlaps (<c>fraction == 0</c>) set <see cref="Box3DSoaShapeCastHit.StartedSolid"/> and continue
     /// searching for the closest non-zero hit across distinct bodies. Note: Box3D's <c>b3ShapeCastMesh</c> and
     /// <c>b3ShapeCastHeightField</c> abort downstream triangles within the same <see cref="Box3DSoaKind.StaticMesh"/>
@@ -1783,12 +1861,14 @@ public sealed class Box3DSoaWorld : IDisposable
         float halfLength,
         (float X, float Y, float Z) translation,
         int ignoreLane = -1,
-        Box3DSoaQueryMask mask = Box3DSoaQueryMask.All)
+        Box3DSoaQueryMask mask = Box3DSoaQueryMask.All,
+        Box3DSoaQueryFilter? filter = null)
     {
         ObjectDisposedException.ThrowIf(_handle == 0, this);
+        var qf = filter ?? Box3DSoaQueryFilter.Default;
         var o = stackalloc float[] { origin.X, origin.Y, origin.Z };
         var t = stackalloc float[] { translation.X, translation.Y, translation.Z };
-        Check(Box3DSoaNative.ymir_box3d_soa_cast_capsule_closest(_handle, o, radius, halfLength, t, ignoreLane, (uint)mask, out var h));
+        Check(Box3DSoaNative.ymir_box3d_soa_cast_capsule_closest(_handle, o, radius, halfLength, t, ignoreLane, (uint)mask, qf.CategoryBits, qf.MaskBits, out var h));
         return new Box3DSoaShapeCastHit(
             h.Hit != 0,
             h.StartedSolid != 0,
@@ -2094,7 +2174,8 @@ public sealed class Box3DSoaWorld : IDisposable
         Box3DSoaKind kind, ulong stableId, (float X, float Y, float Z) position,
         (float X, float Y, float Z, float W) rotation, (float, float, float) size, float density,
         (float X, float Y, float Z) velocity, float friction, float restitution, int parent, int limb,
-        float rollingResistance = 0f, ulong materialId = 0, Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None)
+        float rollingResistance = 0f, ulong materialId = 0, Box3DSoaBodyFlags flags = Box3DSoaBodyFlags.None,
+        Box3DSoaFilter? filter = null)
     {
         if (rotation == default) rotation = (0f, 0f, 0f, 1f);
         return new Box3DSoaBodyDesc
@@ -2105,6 +2186,7 @@ public sealed class Box3DSoaWorld : IDisposable
             VelocityX = velocity.X, VelocityY = velocity.Y, VelocityZ = velocity.Z,
             Size0 = size.Item1, Size1 = size.Item2, Size2 = size.Item3,
             Density = density, Friction = friction, Restitution = restitution, RollingResistance = rollingResistance, MaterialId = materialId,
+            Filter = filter ?? Box3DSoaFilter.Default,
         };
     }
 
