@@ -112,4 +112,54 @@ public sealed partial class Box3DSoaFluidTests
         Assert.True(dm >= stop - 0.002 && dm <= stop + 0.008, $"dormant blood lies {dm} from the axis, the capsule stops it at {stop}");
         Assert.True(lm > dm + 0.008, $"live skin holds the blood off at {lm}, dormant at {dm}");
     }
+
+    [Fact]
+    public void Settle_foreign_fallback_uses_anchor_position_for_pinned_wet_patch()
+    {
+        // Two wet lanes, both taken by patches on pinned flesh plates: plateA starts at x = 0, plateB at x = 1.
+        // Move boneA (and rotate it 90 deg around Y) to x = 3 so plateA's stale pos is still at x = 0 while its
+        // anchor holds it at x = 3. A third drop settling onto a pedestal at x = 2.9 has no free wet lane and
+        // no patch on its support; it must pool into plateA (distance ~0.1) rather than plateB (distance 1.9).
+        using var world = new Box3DSoaWorld(8, gravityY: -10f, particles: new Box3DSoaParticleCapacities(64, 16, 16, 64, 64, 2, 64, 2, 0));
+        var boneA = world.AddAnchor(1, (0f, 0.3f, 0f));
+        var boneB = world.AddAnchor(2, (1f, 0.3f, 0f));
+        world.AddStaticBox(3, (2.9f, 0.1f, 0f), (0.1f, 0.1f, 0.1f), friction: 0.3f);
+
+        var plateA = Graph.Block(world, (-0.05f, 0.3f, -0.05f), 5, 1, 5, R, 0.01f, Box3DSoaPhase.Of(4));
+        var plateB = Graph.Block(world, (0.95f, 0.3f, -0.05f), 5, 1, 5, R, 0.01f, Box3DSoaPhase.Of(4));
+        for (var i = 0; i < plateA.Length; i++)
+        {
+            var q = world.View;
+            world.Attach(Box3DSoaAttachKind.Body, plateA[i], boneA, (q.ParticleX[plateA[i]], 0f, q.ParticleZ[plateA[i]]), limb: true, oneWay: true);
+            world.Attach(Box3DSoaAttachKind.Body, plateB[i], boneB, (q.ParticleX[plateB[i]] - 1f, 0f, q.ParticleZ[plateB[i]]), limb: true, oneWay: true);
+        }
+
+        var dropA = Graph.Block(world, (0f, 0.3f + 2f * R + 0.001f, 0f), 1, 1, 1, R, FluidMass, FluidPhase);
+        var dropB = Graph.Block(world, (1f, 0.3f + 2f * R + 0.001f, 0f), 1, 1, 1, R, FluidMass, FluidPhase);
+        var dropC = Graph.Block(world, (2.9f, 0.2f + R, 0f), 1, 1, 1, R, FluidMass, FluidPhase);
+
+        Run(world, 20);
+        Assert.True(world.View.SupportParticle[dropA[0].Lane] >= 0, "dropA rests on plateA");
+        Assert.True(world.View.SupportParticle[dropB[0].Lane] >= 0, "dropB rests on plateB");
+        Assert.True(world.View.SupportBody[dropC[0].Lane] >= 0, "dropC rests on the pedestal");
+
+        world.Settle([dropA[0], dropB[0]]);
+        Assert.Equal(0, world.FreeWetSlots);
+        world.SetPinned(plateA, true);
+        world.SetPinned(plateB, true);
+
+        var rot90Y = (0f, MathF.Sqrt(0.5f), 0f, MathF.Sqrt(0.5f));
+        const int steps = 30;
+        for (var s = 1; s <= steps; s++)
+        {
+            world.SetAnchorTarget(boneA, (3f * s / steps, 0.3f, 0f), rot90Y, Dt);
+            world.Step(Dt, Sub);
+        }
+        world.Step(Dt, Sub);
+
+        world.Settle([dropC[0]]);
+        var v = world.View;
+        Assert.Equal(2f * DropVolume, v.WetPatchVolume[0], 1e-9f);
+        Assert.Equal(DropVolume, v.WetPatchVolume[1], 1e-9f);
+    }
 }
