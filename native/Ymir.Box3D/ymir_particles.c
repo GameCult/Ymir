@@ -6,6 +6,8 @@
 
 #include "ymir_particles.h"
 
+#include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +23,17 @@ static v3 vmul(v3 a, float s) { return (v3){a.x * s, a.y * s, a.z * s}; }
 static float vdot(v3 a, v3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static v3 vcross(v3 a, v3 b) { return (v3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 static float vlen(v3 a) { return sqrtf(vdot(a, a)); }
+static float vlen_safe(v3 a)
+{
+    float l = vlen(a);
+    if (isfinite(l))
+    {
+        return l;
+    }
+    double dx = (double)a.x, dy = (double)a.y, dz = (double)a.z;
+    double dl = sqrt(dx * dx + dy * dy + dz * dz);
+    return isfinite(dl) && dl <= (double)FLT_MAX ? (float)dl : INFINITY;
+}
 static float vmin(float a, float b) { return a < b ? a : b; }
 static float vmax(float a, float b) { return a > b ? a : b; }
 static float vclamp(float a, float lo, float hi) { return a < lo ? lo : a > hi ? hi : a; }
@@ -159,6 +172,24 @@ ymir_particles* ymir_particles_create(const ymir_particle_capacities* c, int32_t
     {
         return NULL;
     }
+    // Bound capacities so bucket counts, CSR neighbour offsets, Dijkstra heap size, and layout indexing never overflow 32-bit signed integers.
+    if (c->particles > INT32_MAX / 4 || c->fluid > INT32_MAX / YMIR_FLUID_NEIGHBOURS ||
+        (int64_t)c->distances > INT32_MAX / 2 ||
+        2 * (int64_t)c->distances + (int64_t)c->attachments + 1 > INT32_MAX ||
+        body_capacity > INT32_MAX / 7)
+    {
+        return NULL;
+    }
+    uint64_t need_table = 2ull * (uint64_t)c->particles;
+    uint64_t table = 16ull;
+    while (table < need_table && table < (1ull << 30))
+    {
+        table <<= 1;
+    }
+    if (table < need_table)
+    {
+        return NULL;
+    }
     ymir_particles* p = (ymir_particles*)calloc(1, sizeof(ymir_particles));
     if (p == NULL)
     {
@@ -174,12 +205,7 @@ ymir_particles* ymir_particles_create(const ymir_particle_capacities* c, int32_t
     p->fluid_capacity = c->fluid;
     p->wet_capacity = c->wets;
     p->sensor_capacity = c->sensors;
-    uint32_t table = 16;
-    while (table < 2u * (uint32_t)c->particles)
-    {
-        table <<= 1;
-    }
-    p->table_mask = table - 1;
+    p->table_mask = (uint32_t)(table - 1ull);
     size_t bytes = layout(p, NULL);
     p->arena = calloc(1, bytes);
     if (p->arena == NULL)
@@ -549,7 +575,7 @@ static int32_t settle(ymir_particles* p, int32_t only, int32_t island)
     int32_t size = 0, n = 0;
     for (int32_t i = 0; i < p->particle_count; ++i)
     {
-        p->path[i] = 1.0e30f;
+        p->path[i] = INFINITY;
         p->done[i] = 0;
         p->via[i] = -1;
         p->owner[i] = -1;
@@ -918,7 +944,7 @@ static int32_t rederive_topology(ymir_particles* p, int mode, const int32_t* lan
         settle(p, a, -1);
         for (int32_t b = a + 1; b < p->attachment_count; ++b)
         {
-            if (pairs_with(p, a, b, p->tether_of))
+            if (pairs_with(p, a, b, p->tether_of) && p->via[p->att_particle[b]] >= 0)
             {
                 need += 1 + route_length(p, p->att_particle[b]);
             }
@@ -1007,7 +1033,7 @@ static int32_t rederive_topology(ymir_particles* p, int mode, const int32_t* lan
         settle(p, a, -1);
         for (int32_t b = a + 1; b < p->attachment_count; ++b)
         {
-            if (!pairs_with(p, a, b, p->component))
+            if (!pairs_with(p, a, b, p->component) || p->via[p->att_particle[b]] < 0)
             {
                 continue;
             }
@@ -1029,7 +1055,7 @@ static int32_t rederive_topology(ymir_particles* p, int mode, const int32_t* lan
             p->tether_bound[t] = p->path[q];
             p->tether_edge[t] = -1;
             p->tether_other[t] = b;
-            p->tether_parent[t] = t - 1;
+            p->tether_parent[t] = len > 0 ? t - 1 : -1;
             nt = t + 1;
         }
     }
@@ -1062,7 +1088,7 @@ int32_t ymir_particles_create_particles(ymir_particles* p, int32_t n, const ymir
     {
         fluid += (d[k].phase & YMIR_PHASE_FLUID) != 0;
     }
-    if (p->live_fluid + fluid > p->fluid_capacity)
+    if ((int64_t)p->live_fluid + (int64_t)fluid > (int64_t)p->fluid_capacity)
     {
         return YMIR_PARTICLES_FULL;
     }
@@ -1191,6 +1217,15 @@ int32_t ymir_particles_create_distances(ymir_particles* p, int32_t n, const ymir
         {
             return YMIR_PARTICLES_INVALID_ARGUMENT;
         }
+        if (d[k].rest < 0.0f)
+        {
+            int32_t a = d[k].a.lane, b = d[k].b.lane;
+            float rest = vlen_safe(vsub((v3){p->rest_x[a], p->rest_y[a], p->rest_z[a]}, (v3){p->rest_x[b], p->rest_y[b], p->rest_z[b]}));
+            if (!isfinite(rest))
+            {
+                return YMIR_PARTICLES_INVALID_ARGUMENT;
+            }
+        }
     }
     if (free_count(p->dist_live, 0, p->dist_removed_at, p->distance_count, p->distance_capacity, step_count) < n)
     {
@@ -1208,7 +1243,7 @@ int32_t ymir_particles_create_distances(ymir_particles* p, int32_t n, const ymir
         p->dist_b[e] = b;
         p->dist_rest[e] = d[k].rest >= 0.0f
                               ? d[k].rest
-                              : vlen(vsub((v3){p->rest_x[a], p->rest_y[a], p->rest_z[a]}, (v3){p->rest_x[b], p->rest_y[b], p->rest_z[b]}));
+                              : vlen_safe(vsub((v3){p->rest_x[a], p->rest_y[a], p->rest_z[a]}, (v3){p->rest_x[b], p->rest_y[b], p->rest_z[b]}));
         p->dist_compliance[e] = d[k].compliance;
         p->dist_tension[e] = 0.0f;
         p->dist_live[e] = 1;
@@ -1236,6 +1271,40 @@ int32_t ymir_particles_create_distances(ymir_particles* p, int32_t n, const ymir
     return YMIR_PARTICLES_OK;
 }
 
+static float bend_rest_offset(v3 ra, v3 rb, v3 rc)
+{
+    v3 centroid = vmul(vadd(vadd(ra, rb), rc), 1.0f / 3.0f);
+    float br = vlen(vsub(rb, centroid));
+    if (isfinite(br))
+    {
+        return br;
+    }
+    double cx = ((double)ra.x + (double)rb.x + (double)rc.x) / 3.0;
+    double cy = ((double)ra.y + (double)rb.y + (double)rc.y) / 3.0;
+    double cz = ((double)ra.z + (double)rb.z + (double)rc.z) / 3.0;
+    double dx = (double)rb.x - cx, dy = (double)rb.y - cy, dz = (double)rb.z - cz;
+    double dbr = sqrt(dx * dx + dy * dy + dz * dz);
+    return isfinite(dbr) && dbr <= (double)FLT_MAX ? (float)dbr : INFINITY;
+}
+
+static float bend_limit_offset(float l1, float l2, float max_angle)
+{
+    if (max_angle < 0.0f)
+    {
+        return -1.0f;
+    }
+    float c = cosf(max_angle);
+    float expr = l1 * l1 + l2 * l2 - 2.0f * l1 * l2 * c;
+    if (isfinite(expr))
+    {
+        return sqrtf(vmax(0.0f, expr)) / 3.0f;
+    }
+    double dl1 = (double)l1, dl2 = (double)l2;
+    double de = dl1 * dl1 + dl2 * dl2 - 2.0 * dl1 * dl2 * (double)c;
+    double dbl = sqrt(de > 0.0 ? de : 0.0) / 3.0;
+    return isfinite(dbl) && dbl <= (double)FLT_MAX ? (float)dbl : INFINITY;
+}
+
 int32_t ymir_particles_create_bends(ymir_particles* p, int32_t n, const ymir_bend_desc* d, uint64_t step_count, ymir_handle* out)
 {
     if (p == NULL || n < 0 || (n > 0 && d == NULL))
@@ -1247,7 +1316,9 @@ int32_t ymir_particles_create_bends(ymir_particles* p, int32_t n, const ymir_ben
         int32_t e1 = d[k].e1.lane, e2 = d[k].e2.lane;
         if (!distance_ok(p, e1, d[k].e1.generation) || !distance_ok(p, e2, d[k].e2.generation) || e1 == e2 ||
             !isfinite(d[k].compliance) || !isfinite(d[k].max_angle) || d[k].max_angle > 3.14159265f ||
-            (d[k].compliance < 0.0f && d[k].max_angle < 0.0f) || !(p->dist_rest[e1] > 0.0f) || !(p->dist_rest[e2] > 0.0f))
+            (d[k].compliance < 0.0f && d[k].max_angle < 0.0f) ||
+            !isfinite(p->dist_rest[e1]) || !(p->dist_rest[e1] > 0.0f) ||
+            !isfinite(p->dist_rest[e2]) || !(p->dist_rest[e2] > 0.0f))
         {
             return YMIR_PARTICLES_INVALID_ARGUMENT; // a bend that does nothing, or over links of no length, or not over two links
         }
@@ -1256,6 +1327,19 @@ int32_t ymir_particles_create_bends(ymir_particles* p, int32_t n, const ymir_ben
         if (shared != 1)
         {
             return YMIR_PARTICLES_INVALID_ARGUMENT; // the two distances must share exactly one particle
+        }
+        int32_t a, b, c;
+        if (b1 == a2) { a = a1; b = b1; c = b2; }
+        else if (a1 == a2) { a = b1; b = a1; c = b2; }
+        else if (b1 == b2) { a = a1; b = b1; c = a2; }
+        else { a = b1; b = a1; c = a2; }
+        v3 ra = {p->rest_x[a], p->rest_y[a], p->rest_z[a]}, rb = {p->rest_x[b], p->rest_y[b], p->rest_z[b]},
+           rc = {p->rest_x[c], p->rest_y[c], p->rest_z[c]};
+        float br = bend_rest_offset(ra, rb, rc);
+        float bl = bend_limit_offset(p->dist_rest[e1], p->dist_rest[e2], d[k].max_angle);
+        if (!isfinite(br) || (d[k].max_angle >= 0.0f && !isfinite(bl)))
+        {
+            return YMIR_PARTICLES_INVALID_ARGUMENT;
         }
     }
     if (free_count(p->bend_live, 0, p->bend_removed_at, p->bend_count, p->bend_capacity, step_count) < n)
@@ -1279,12 +1363,10 @@ int32_t ymir_particles_create_bends(ymir_particles* p, int32_t n, const ymir_ben
         p->bend_a[i] = a; p->bend_b[i] = b; p->bend_c[i] = c;
         v3 ra = {p->rest_x[a], p->rest_y[a], p->rest_z[a]}, rb = {p->rest_x[b], p->rest_y[b], p->rest_z[b]},
            rc = {p->rest_x[c], p->rest_y[c], p->rest_z[c]};
-        v3 centroid = vmul(vadd(vadd(ra, rb), rc), 1.0f / 3.0f);
-        p->bend_rest[i] = vlen(vsub(rb, centroid));
-        float l1 = p->dist_rest[e1], l2 = p->dist_rest[e2];
+        p->bend_rest[i] = bend_rest_offset(ra, rb, rc);
         // |b - centroid| = |(a - b) + (c - b)| / 3, and at deflection phi from straight the links' sum has
         // squared length l1^2 + l2^2 - 2 l1 l2 cos(phi): the offset at the limit.
-        p->bend_limit[i] = d[k].max_angle < 0.0f ? -1.0f : sqrtf(vmax(0.0f, l1 * l1 + l2 * l2 - 2.0f * l1 * l2 * cosf(d[k].max_angle))) / 3.0f;
+        p->bend_limit[i] = bend_limit_offset(p->dist_rest[e1], p->dist_rest[e2], d[k].max_angle);
         p->bend_compliance[i] = d[k].compliance;
         p->bend_live[i] = 1;
         if (out != NULL)
@@ -1502,7 +1584,7 @@ typedef struct phase
 // Generalised inverse mass of a proxy along unit `n` at world point `at`.
 static float proxy_w(const ymir_particle_proxy* b, v3 at, v3 n)
 {
-    if (b->inv_mass == 0.0f)
+    if (!isfinite(b->inv_mass) || b->inv_mass <= 0.0f)
     {
         return 0.0f;
     }
@@ -1515,7 +1597,7 @@ static float proxy_w(const ymir_particle_proxy* b, v3 at, v3 n)
 // velocity-level impulse (imp / h) the caller applies to the body before Box3D integrates its position.
 static void proxy_push(const phase* f, ymir_particle_proxy* b, v3 at, v3 imp)
 {
-    if (b->inv_mass == 0.0f)
+    if (!isfinite(b->inv_mass) || b->inv_mass <= 0.0f)
     {
         return;
     }
@@ -1526,6 +1608,7 @@ static void proxy_push(const phase* f, ymir_particle_proxy* b, v3 at, v3 imp)
     b->position[1] += imp.y * b->inv_mass;
     b->position[2] += imp.z * b->inv_mass;
     float* q = b->rotation;
+    float prev[4] = {q[0], q[1], q[2], q[3]};
     float dq[4] = {
         0.5f * (dtheta.x * q[3] + dtheta.y * q[2] - dtheta.z * q[1]),
         0.5f * (dtheta.y * q[3] + dtheta.z * q[0] - dtheta.x * q[2]),
@@ -1537,10 +1620,29 @@ static void proxy_push(const phase* f, ymir_particle_proxy* b, v3 at, v3 imp)
         q[k] += dq[k];
         n2 += q[k] * q[k];
     }
-    float inv = 1.0f / sqrtf(n2);
-    for (int k = 0; k < 4; ++k)
+    float inv = n2 > 0.0f && isfinite(n2) ? 1.0f / sqrtf(n2) : 0.0f;
+    if (inv > 0.0f && isfinite(inv))
     {
-        q[k] *= inv;
+        for (int k = 0; k < 4; ++k)
+        {
+            q[k] *= inv;
+        }
+    }
+    else
+    {
+        float pn2 = prev[0] * prev[0] + prev[1] * prev[1] + prev[2] * prev[2] + prev[3] * prev[3];
+        if (pn2 > 0.0f && isfinite(pn2))
+        {
+            for (int k = 0; k < 4; ++k)
+            {
+                q[k] = prev[k];
+            }
+        }
+        else
+        {
+            q[0] = q[1] = q[2] = 0.0f;
+            q[3] = 1.0f;
+        }
     }
     b->sub_impulse[0] += imp.x * f->inv_h;
     b->sub_impulse[1] += imp.y * f->inv_h;
@@ -1593,7 +1695,12 @@ static uint32_t cell_hash(int32_t a, int32_t b, int32_t c, uint32_t mask)
 
 static int32_t cell_of(float v, float inv_cell)
 {
-    return (int32_t)vclamp(floorf(v * inv_cell), -1.0e6f, 1.0e6f);
+    float s = floorf(v * inv_cell);
+    if (!isfinite(s))
+    {
+        return s < 0.0f ? -1000000 : (s > 0.0f ? 1000000 : 0);
+    }
+    return (int32_t)vclamp(s, -1.0e6f, 1.0e6f);
 }
 
 // Counting sort into a hash grid of `mask` + 1 buckets and cell 1 / inv_cell: the live particles' predicted positions, fluid and
@@ -1601,8 +1708,8 @@ static int32_t cell_of(float v, float inv_cell)
 // the same on every run, whatever the bucket count.
 static void grid_sort(ymir_particles* p, float inv_cell, int solids, uint32_t mask)
 {
-    int32_t buckets = (int32_t)mask + 1;
-    memset(p->cell_start, 0, sizeof(int32_t) * (size_t)(buckets + 1));
+    size_t buckets = (size_t)mask + 1u;
+    memset(p->cell_start, 0, sizeof(int32_t) * (buckets + 1u));
     for (int32_t k = 0; k < p->act_n; ++k)
     {
         int32_t i = p->act[k];
@@ -1613,11 +1720,11 @@ static void grid_sort(ymir_particles* p, float inv_cell, int solids, uint32_t ma
         p->cell_x[i] = cell_of(p->pp_x[i], inv_cell);
         p->cell_y[i] = cell_of(p->pp_y[i], inv_cell);
         p->cell_z[i] = cell_of(p->pp_z[i], inv_cell);
-        p->cell_start[cell_hash(p->cell_x[i], p->cell_y[i], p->cell_z[i], mask) + 1]++;
+        p->cell_start[(size_t)cell_hash(p->cell_x[i], p->cell_y[i], p->cell_z[i], mask) + 1u]++;
     }
-    for (int32_t c = 0; c < buckets; ++c)
+    for (size_t c = 0; c < buckets; ++c)
     {
-        p->cell_start[c + 1] += p->cell_start[c];
+        p->cell_start[c + 1u] += p->cell_start[c];
         p->cell_fill[c] = 0;
     }
     for (int32_t k = 0; k < p->act_n; ++k)
@@ -1647,13 +1754,21 @@ static void build_grid(ymir_particles* p)
             ++members;
         }
     }
-    uint32_t table = 16;
-    while (table < 2u * (uint32_t)members)
+    uint64_t need_table = 2ull * (uint64_t)members;
+    uint64_t max_table = (uint64_t)p->table_mask + 1ull;
+    uint64_t table = 16ull;
+    while (table < need_table && table < max_table)
     {
         table <<= 1;
     }
-    p->grid_mask = table - 1 < p->table_mask ? table - 1 : p->table_mask;
-    grid_sort(p, rmax > 0.0f ? 1.0f / (2.0f * rmax) : 0.0f, 1, p->grid_mask);
+    p->grid_mask = (uint32_t)(table - 1ull);
+    float cell = 2.0f * rmax;
+    float inv_cell = cell > 0.0f ? 1.0f / cell : 0.0f;
+    if (!isfinite(inv_cell))
+    {
+        inv_cell = 0.0f;
+    }
+    grid_sort(p, inv_cell, 1, p->grid_mask);
 }
 
 
@@ -1795,6 +1910,12 @@ static float kernel_h(const ymir_particles* p, int32_t i, int32_t j)
     return 2.0f * (p->radius[i] + p->radius[j]);
 }
 
+// Normal float32 kernel range where h^9, h^6, and |spiky|^2 (~1/h^8) stay strictly inside normal IEEE-754 float32 bounds.
+static int kernel_fast_ok(float h)
+{
+    return h >= 1.0e-3f && h <= 1.0e3f;
+}
+
 static float n0_of(const ymir_particles* p, float h)
 {
     return p->fluid_k / (h * h * h);
@@ -1802,8 +1923,26 @@ static float n0_of(const ymir_particles* p, float h)
 
 static float poly6(float r2, float h)
 {
-    float d = h * h - r2, h3 = h * h * h;
-    return d > 0.0f ? YMIR_POLY6 / (h3 * h3 * h3) * d * d * d : 0.0f;
+    float h2 = h * h;
+    float d = h2 - r2;
+    if (!(d > 0.0f))
+    {
+        return 0.0f;
+    }
+    float h3 = h * h * h;
+    float h9 = h3 * h3 * h3;
+    if (h9 > 1.0e-30f && isfinite(h9))
+    {
+        return YMIR_POLY6 / h9 * d * d * d;
+    }
+    double dh = (double)h;
+    double u = 1.0 - (double)r2 / (dh * dh);
+    if (!(u > 0.0))
+    {
+        return 0.0f;
+    }
+    double w = (double)YMIR_POLY6 * (u * u * u) / (dh * dh * dh);
+    return isfinite(w) ? (float)w : 0.0f;
 }
 
 // Gradient of W at displacement d (|d| = r) for reach h: Spiky, along d.
@@ -1823,21 +1962,58 @@ static void density_correct(ymir_particles* p, int32_t i, int32_t j)
         return;
     }
     v3 d = vsub(P(p, p->pp_x, p->pp_y, p->pp_z, i), P(p, p->pp_x, p->pp_y, p->pp_z, j));
-    float h = kernel_h(p, i, j), r2 = vdot(d, d), l = p->lambda[i] + p->lambda[j];
-    if (r2 >= h * h || r2 < 1e-12f || l == 0.0f)
+    float h = kernel_h(p, i, j), l = p->lambda[i] + p->lambda[j];
+    if (l == 0.0f || !isfinite(l))
     {
         return;
     }
-    v3 corr = vmul(spiky(d, sqrtf(r2), h), l / n0_of(p, h));
+    v3 corr;
+    if (kernel_fast_ok(h))
+    {
+        float r2 = vdot(d, d);
+        if (r2 >= h * h || r2 < 1e-12f)
+        {
+            return;
+        }
+        corr = vmul(spiky(d, sqrtf(r2), h), l / n0_of(p, h));
+    }
+    else
+    {
+        // Dimensionless factored form: (grad W / n0(h)) = (YMIR_SPIKY / (fluid_k * h)) * (1 - r / h)^2 * (d / r).
+        double dh = (double)h;
+        if (!(dh > 0.0) || !isfinite(dh))
+        {
+            return;
+        }
+        double dx = (double)d.x, dy = (double)d.y, dz = (double)d.z;
+        double dr2 = dx * dx + dy * dy + dz * dz;
+        double r = sqrt(dr2);
+        if (!(r < dh) || !(r > 1.0e-12 * dh))
+        {
+            return;
+        }
+        double t = 1.0 - r / dh;
+        double s = ((double)YMIR_SPIKY / ((double)p->fluid_k * dh)) * (t * t) / r * (double)l;
+        if (!isfinite(s))
+        {
+            return;
+        }
+        corr = (v3){(float)(dx * s), (float)(dy * s), (float)(dz * s)};
+        if (!finite3(&corr.x))
+        {
+            return;
+        }
+    }
     v3 di = vmul(corr, p->w[i]), dj = vmul(corr, p->w[j]);
     p->dp_x[i] += di.x; p->dp_y[i] += di.y; p->dp_z[i] += di.z;
     p->dp_x[j] -= dj.x; p->dp_y[j] -= dj.y; p->dp_z[j] -= dj.z;
 }
 
 // The fluid grid: every live lane (a kernel pair can hold a solid) in the tables build_grid left, rebuilt at the kernel cell 4 rfmax.
-// A kernel pair reaches h = 2 (ri + rj), at most 2 (rfmax + rmax): fluid_rings cells hold it (1 at equal radii). Then the lanes'
-// predicted position, inverse mass and phase are copied into sorted order, so a bucket's candidates read contiguously; sorted[q] is
-// the lane of sorted index q. Nothing after the fluid pass reads this grid. Returns rmax over the live lanes.
+// A kernel pair reaches h = 2 (ri + rj), at most 2 (rfmax + rmax): fluid_rings cells hold it (1 at equal radii). Extreme radius
+// ratios widen the cell to the maximum reach (1 ring) or collapse to a single cell when degenerate so the walk stays bounded.
+// Then the lanes' predicted position, inverse mass and phase are copied into sorted order, so a bucket's candidates read
+// contiguously; sorted[q] is the lane of sorted index q. Nothing after the fluid pass reads this grid. Returns rmax over the live lanes.
 static float fluid_grid(ymir_particles* p)
 {
     float rmax = 0.0f, rfmax = 0.0f;
@@ -1847,8 +2023,28 @@ static float fluid_grid(ymir_particles* p)
         rmax = vmax(rmax, p->radius[i]);
         rfmax = (p->phase[i] & YMIR_PHASE_FLUID) ? vmax(rfmax, p->radius[i]) : rfmax;
     }
-    float inv_cell = 1.0f / (4.0f * rfmax);
-    p->fluid_rings = (int32_t)ceilf(2.0f * (rfmax + rmax) * inv_cell);
+    float base_cell = 4.0f * rfmax;
+    float inv_cell = base_cell > 0.0f ? 1.0f / base_cell : 0.0f;
+    float raw_rings = (isfinite(inv_cell) && inv_cell > 0.0f) ? ceilf(2.0f * (rfmax + rmax) * inv_cell) : 0.0f;
+    if (isfinite(inv_cell) && inv_cell > 0.0f && isfinite(raw_rings) && raw_rings >= 1.0f && raw_rings <= 4.0f)
+    {
+        p->fluid_rings = (int32_t)raw_rings;
+    }
+    else
+    {
+        float wide_cell = 2.0f * (rfmax + rmax);
+        float wide_inv = (wide_cell > 0.0f && isfinite(wide_cell)) ? 1.0f / wide_cell : 0.0f;
+        if (isfinite(wide_inv) && wide_inv > 0.0f)
+        {
+            inv_cell = wide_inv;
+            p->fluid_rings = 1;
+        }
+        else
+        {
+            inv_cell = 0.0f;
+            p->fluid_rings = 0;
+        }
+    }
     grid_sort(p, inv_cell, 0, p->table_mask);
     for (int32_t q = 0; q < p->act_n; ++q) // the lanes grid_sort placed
     {
@@ -1881,7 +2077,8 @@ static void fluid_density(ymir_particles* p)
         p->dp_x[i] = p->dp_y[i] = p->dp_z[i] = 0.0f;
     }
     float rmax = fluid_grid(p);
-    int32_t rings = p->fluid_rings, used = 0, arena = p->fluid_capacity * YMIR_FLUID_NEIGHBOURS;
+    int32_t rings = p->fluid_rings;
+    int64_t used = 0, arena = (int64_t)p->fluid_capacity * YMIR_FLUID_NEIGHBOURS;
     for (int32_t qi = 0; qi < p->act_n; ++qi)
     {
         if (!(p->sphase[qi] & YMIR_PHASE_FLUID))
@@ -1889,8 +2086,8 @@ static void fluid_density(ymir_particles* p)
             continue;
         }
         int32_t i = p->sorted[qi];
-        v3 xi = {p->sx[qi], p->sy[qi], p->sz[qi]}, gsum = {0.0f, 0.0f, 0.0f};
-        float h0 = 4.0f * p->radius[i], n0 = n0_of(p, h0), n = poly6(0.0f, h0), ssum = 0.0f, wi = p->w[i];
+        v3 xi = {p->sx[qi], p->sy[qi], p->sz[qi]};
+        float h0 = 4.0f * p->radius[i], wi = p->w[i];
         float reach = 2.0f * (p->radius[i] + rmax), reach2 = reach * reach;
         int32_t buf[YMIR_FLUID_CANDIDATES], m = 0, hits = 0, stamp = qi + 1;
         for (int32_t da = -rings; da <= rings; ++da)
@@ -1914,43 +2111,113 @@ static void fluid_density(ymir_particles* p)
         }
         p->fluid_overflow += hits - m;
         int32_t* list = p->nbr + used;
-        p->nbr_start[i] = used;
+        p->nbr_start[i] = (int32_t)used;
         int32_t count = 0;
-        for (int32_t k = 0; k < m; ++k)
+        if (h0 >= 2.0e-3f && h0 <= 1.0e3f && rmax <= 2.5e2f)
         {
-            int32_t q = buf[k], j = p->sorted[q];
-            if (!(p->sphase[q] & YMIR_PHASE_FLUID) && !collides(p, i, j)) // fluid shares the density with fluid, and with the solids it would touch by contact
+            v3 gsum = {0.0f, 0.0f, 0.0f};
+            float n0 = n0_of(p, h0), n = poly6(0.0f, h0), ssum = 0.0f;
+            for (int32_t k = 0; k < m; ++k)
             {
-                continue;
+                int32_t q = buf[k], j = p->sorted[q];
+                if (!(p->sphase[q] & YMIR_PHASE_FLUID) && !collides(p, i, j)) // fluid shares the density with fluid, and with the solids it would touch by contact
+                {
+                    continue;
+                }
+                v3 d = vsub(xi, (v3){p->sx[q], p->sy[q], p->sz[q]});
+                float h = kernel_h(p, i, j), r2 = vdot(d, d);
+                if (r2 >= h * h)
+                {
+                    continue;
+                }
+                if (used + count < arena)
+                {
+                    list[count++] = j;
+                }
+                else
+                {
+                    p->fluid_overflow++;
+                }
+                n += poly6(r2, h);
+                if (r2 >= 1e-12f)
+                {
+                    v3 g = spiky(d, sqrtf(r2), h);
+                    gsum = vadd(gsum, g);
+                    ssum += p->sw[q] * vdot(g, g);
+                }
             }
-            v3 d = vsub(xi, (v3){p->sx[q], p->sy[q], p->sz[q]});
-            float h = kernel_h(p, i, j), r2 = vdot(d, d);
-            if (r2 >= h * h)
-            {
-                continue;
-            }
-            if (used + count < arena)
-            {
-                list[count++] = j;
-            }
-            else
-            {
-                p->fluid_overflow++;
-            }
-            n += poly6(r2, h);
-            if (r2 >= 1e-12f)
-            {
-                v3 g = spiky(d, sqrtf(r2), h);
-                gsum = vadd(gsum, g);
-                ssum += p->sw[q] * vdot(g, g);
-            }
+            p->nbr_count[i] = count;
+            used += count;
+            float c = vmax(n / n0 - 1.0f, 0.0f);
+            p->density[i] = n / n0;
+            float den = (wi * vdot(gsum, gsum) + ssum) / (n0 * n0) + YMIR_PBF_EPS * wi;
+            p->lambda[i] = c == 0.0f || !(den > 0.0f) || !isfinite(den) ? 0.0f : -c / den;
         }
-        p->nbr_count[i] = count;
-        used += count;
-        float c = vmax(n / n0 - 1.0f, 0.0f);
-        p->density[i] = n / n0;
-        float den = (wi * vdot(gsum, gsum) + ssum) / (n0 * n0) + YMIR_PBF_EPS * wi;
-        p->lambda[i] = c == 0.0f || den == 0.0f ? 0.0f : -c / den;
+        else
+        {
+            // Stabilized dimensionless path: evaluates n / n0(h0) and (grad W) / n0(h0) in double so h^9 underflow
+            // and |spiky|^2 overflow cannot produce inf/nan at micron or giant radii.
+            double dh0 = (double)h0;
+            double inv_fk = 1.0 / (double)p->fluid_k;
+            double n_norm = (double)YMIR_POLY6 * inv_fk; // self W(0, h0) / n0(h0)
+            double gx = 0.0, gy = 0.0, gz = 0.0, ssum = 0.0;
+            for (int32_t k = 0; k < m; ++k)
+            {
+                int32_t q = buf[k], j = p->sorted[q];
+                if (!(p->sphase[q] & YMIR_PHASE_FLUID) && !collides(p, i, j))
+                {
+                    continue;
+                }
+                double dx = (double)xi.x - (double)p->sx[q];
+                double dy = (double)xi.y - (double)p->sy[q];
+                double dz = (double)xi.z - (double)p->sz[q];
+                double dh = 2.0 * ((double)p->radius[i] + (double)p->radius[j]);
+                if (!(dh > 0.0) || !isfinite(dh))
+                {
+                    continue;
+                }
+                double dr2 = dx * dx + dy * dy + dz * dz;
+                double dh2 = dh * dh;
+                if (!(dr2 < dh2))
+                {
+                    continue;
+                }
+                if (used + count < arena)
+                {
+                    list[count++] = j;
+                }
+                else
+                {
+                    p->fluid_overflow++;
+                }
+                double ratio = dh0 / dh; // strictly in (0, 2)
+                double ratio3 = ratio * ratio * ratio;
+                double u = 1.0 - dr2 / dh2;
+                if (u > 0.0)
+                {
+                    n_norm += (double)YMIR_POLY6 * inv_fk * ratio3 * (u * u * u);
+                }
+                double r = sqrt(dr2);
+                if (r > 1.0e-12 * dh && r < dh)
+                {
+                    double t = 1.0 - r / dh;
+                    double gs = ((double)YMIR_SPIKY * inv_fk / dh) * ratio3 * (t * t) / r;
+                    double cgx = dx * gs, cgy = dy * gs, cgz = dz * gs;
+                    if (isfinite(cgx) && isfinite(cgy) && isfinite(cgz))
+                    {
+                        gx += cgx; gy += cgy; gz += cgz;
+                        ssum += (double)p->sw[q] * (cgx * cgx + cgy * cgy + cgz * cgz);
+                    }
+                }
+            }
+            p->nbr_count[i] = count;
+            used += count;
+            double c = n_norm > 1.0 ? n_norm - 1.0 : 0.0;
+            p->density[i] = isfinite(n_norm) ? (float)n_norm : 0.0f;
+            double den = (double)wi * (gx * gx + gy * gy + gz * gz) + ssum + (double)YMIR_PBF_EPS * (double)wi;
+            double lam = (c == 0.0 || !(den > 0.0) || !isfinite(den)) ? 0.0 : -c / den;
+            p->lambda[i] = isfinite(lam) ? (float)lam : 0.0f;
+        }
     }
     for (int32_t i = 0; i < p->particle_count; ++i)
     {
@@ -2026,13 +2293,43 @@ static void viscosity_pair(ymir_particles* p, int32_t i, int32_t j)
         return;
     }
     float c = 0.5f * (p->mat_viscosity[p->material[i]] + p->mat_viscosity[p->material[j]]);
-    v3 d = vsub(P(p, p->pos_x, p->pos_y, p->pos_z, i), P(p, p->pos_x, p->pos_y, p->pos_z, j));
-    float h = kernel_h(p, i, j), r2 = vdot(d, d);
-    if (c == 0.0f || r2 >= h * h)
+    if (c == 0.0f)
     {
         return;
     }
-    v3 dv = vmul(vsub(P(p, p->vel_x, p->vel_y, p->vel_z, j), P(p, p->vel_x, p->vel_y, p->vel_z, i)), c * poly6(r2, h) / n0_of(p, h));
+    v3 d = vsub(P(p, p->pos_x, p->pos_y, p->pos_z, i), P(p, p->pos_x, p->pos_y, p->pos_z, j));
+    float h = kernel_h(p, i, j);
+    float factor;
+    if (kernel_fast_ok(h))
+    {
+        float r2 = vdot(d, d);
+        if (r2 >= h * h)
+        {
+            return;
+        }
+        factor = c * poly6(r2, h) / n0_of(p, h);
+    }
+    else
+    {
+        double dh = (double)h;
+        if (!(dh > 0.0) || !isfinite(dh))
+        {
+            return;
+        }
+        double dr2 = (double)d.x * (double)d.x + (double)d.y * (double)d.y + (double)d.z * (double)d.z;
+        double u = 1.0 - dr2 / (dh * dh);
+        if (!(u > 0.0))
+        {
+            return;
+        }
+        double f = (double)c * ((double)YMIR_POLY6 / (double)p->fluid_k) * (u * u * u);
+        if (!isfinite(f))
+        {
+            return;
+        }
+        factor = (float)f;
+    }
+    v3 dv = vmul(vsub(P(p, p->vel_x, p->vel_y, p->vel_z, j), P(p, p->vel_x, p->vel_y, p->vel_z, i)), factor);
     v3 di = vmul(dv, 2.0f * p->w[i] / wsum), dj = vmul(dv, 2.0f * p->w[j] / wsum);
     p->dp_x[i] += di.x; p->dp_y[i] += di.y; p->dp_z[i] += di.z;
     p->dp_x[j] -= dj.x; p->dp_y[j] -= dj.y; p->dp_z[j] -= dj.z;
@@ -2102,8 +2399,28 @@ static float proxy_distance(const ymir_particle_proxy* b, v3 x, v3* normal, v3* 
         {
             v3 out = {vmax(q.x, 0.0f), vmax(q.y, 0.0f), vmax(q.z, 0.0f)};
             d = vlen(out);
-            nl = (v3){l.x < 0.0f ? -out.x : out.x, l.y < 0.0f ? -out.y : out.y, l.z < 0.0f ? -out.z : out.z};
-            nl = vmul(nl, 1.0f / d);
+            if (d > 1e-9f && isfinite(d))
+            {
+                nl = (v3){l.x < 0.0f ? -out.x : out.x, l.y < 0.0f ? -out.y : out.y, l.z < 0.0f ? -out.z : out.z};
+                nl = vmul(nl, 1.0f / d);
+            }
+            else
+            {
+                float m = vmax(out.x, vmax(out.y, out.z));
+                if (m > 0.0f && isfinite(m))
+                {
+                    v3 so = {out.x / m, out.y / m, out.z / m};
+                    float sl = vlen(so);
+                    d = m * sl;
+                    v3 snl = {l.x < 0.0f ? -so.x : so.x, l.y < 0.0f ? -so.y : so.y, l.z < 0.0f ? -so.z : so.z};
+                    nl = sl > 0.0f ? vmul(snl, 1.0f / sl) : (v3){0.0f, 1.0f, 0.0f};
+                }
+                else
+                {
+                    d = 0.0f;
+                    nl = (v3){0.0f, 1.0f, 0.0f};
+                }
+            }
         }
         else
         {
@@ -2124,11 +2441,33 @@ static float proxy_distance(const ymir_particle_proxy* b, v3 x, v3* normal, v3* 
         }
         v3 v = vsub(x, centre);
         float l = vlen(v);
-        n = l > 1e-9f ? vmul(v, 1.0f / l) : (v3){0.0f, 1.0f, 0.0f};
+        if (isfinite(l) && l > 1e-9f)
+        {
+            n = vmul(v, 1.0f / l);
+        }
+        else if (!isfinite(l) || l == 0.0f)
+        {
+            float m = vmax(fabsf(v.x), vmax(fabsf(v.y), fabsf(v.z)));
+            if (m > 0.0f && isfinite(m))
+            {
+                v3 sv = {v.x / m, v.y / m, v.z / m};
+                float sl = vlen(sv);
+                l = m * sl;
+                n = sl > 0.0f ? vmul(sv, 1.0f / sl) : (v3){0.0f, 1.0f, 0.0f};
+            }
+            else
+            {
+                n = (v3){0.0f, 1.0f, 0.0f};
+            }
+        }
+        else
+        {
+            n = (v3){0.0f, 1.0f, 0.0f};
+        }
         d = l - b->size[0];
     }
     *normal = n;
-    *surface = vsub(x, vmul(n, d));
+    *surface = isfinite(d) ? vsub(x, vmul(n, d)) : c;
     return d;
 }
 
@@ -2239,7 +2578,7 @@ static void body_contacts(phase* f)
             }
             v3 n, s;
             float d = proxy_distance(b, x, &n, &s);
-            if (d >= r)
+            if (!(d < r))
             {
                 continue;
             }
@@ -2250,6 +2589,10 @@ static void body_contacts(phase* f)
             float depth = r - d;
             float wb = proxy_w(b, s, n);
             float w = wi + wb;
+            if (!(w > 0.0f) || !isfinite(w))
+            {
+                continue;
+            }
             x = vadd(x, vmul(n, depth * wi / w));
             proxy_push(f, b, s, vmul(n, -depth / w));
             float mu_k = mu;
@@ -2268,13 +2611,16 @@ static void body_contacts(phase* f)
                 v3 slip = vsub(vsub(x, P(p, p->pos_x, p->pos_y, p->pos_z, i)), vmul(vb, f->h)); // (x - x_prev) - v_body h
                 slip = vsub(slip, vmul(n, vdot(slip, n)));
                 float sl = vlen(slip);
-                if (sl > 1e-9f)
+                if (sl > 1e-9f && isfinite(sl))
                 {
                     v3 t = vmul(slip, 1.0f / sl);
                     float move = vmin(sl, mu_k * depth);
                     float wt = wi + proxy_w(b, s, t);
-                    x = vsub(x, vmul(t, move * wi / wt));
-                    proxy_push(f, b, s, vmul(t, move / wt));
+                    if (wt > 0.0f && isfinite(wt))
+                    {
+                        x = vsub(x, vmul(t, move * wi / wt));
+                        proxy_push(f, b, s, vmul(t, move / wt));
+                    }
                 }
             }
             put(p->pp_x, p->pp_y, p->pp_z, i, x);
@@ -2308,14 +2654,15 @@ static void solve_attachments(phase* f)
         int32_t a = p->act_att[m], i = p->att_particle[a];
         v3 at = end_point(p, a);
         v3 d = vsub(P(p, p->pp_x, p->pp_y, p->pp_z, i), at);
-        float len = vlen(d);
-        if (len < 1e-9f)
+        float len = vlen_safe(d);
+        if (!(len >= 1e-9f) || !isfinite(len))
         {
             continue;
         }
         v3 n = vmul(d, 1.0f / len);
-        float den = p->w[i] + end_w(p, a, at, n) + p->att_compliance[a] / (f->h * f->h);
-        if (den == 0.0f)
+        float alpha = p->att_compliance[a] > 0.0f ? p->att_compliance[a] / (f->h * f->h) : 0.0f;
+        float den = p->w[i] + end_w(p, a, at, n) + alpha;
+        if (!(den > 0.0f) || !isfinite(den))
         {
             continue;
         }
@@ -2334,15 +2681,21 @@ static void solve_distances(phase* f)
     for (int32_t m = 0; m < p->act_dist_n; ++m)
     {
         int32_t e = p->act_dist[m], i = p->dist_a[e], j = p->dist_b[e];
-        float wi = p->w[i], wj = p->w[j], alpha = p->dist_compliance[e] / (f->h * f->h);
+        float wi = p->w[i], wj = p->w[j];
+        float alpha = p->dist_compliance[e] > 0.0f ? p->dist_compliance[e] / (f->h * f->h) : 0.0f;
         v3 d = vsub(P(p, p->pp_x, p->pp_y, p->pp_z, j), P(p, p->pp_x, p->pp_y, p->pp_z, i));
-        float len = vlen(d);
-        if (len < 1e-9f || wi + wj + alpha == 0.0f)
+        float len = vlen_safe(d);
+        float den = wi + wj + alpha;
+        if (!(len >= 1e-9f) || !isfinite(len) || !(den > 0.0f) || !isfinite(den))
         {
             continue;
         }
         v3 n = vmul(d, 1.0f / len);
-        float dl = -(len - p->dist_rest[e]) / (wi + wj + alpha);
+        float dl = -(len - p->dist_rest[e]) / den;
+        if (!isfinite(dl))
+        {
+            continue;
+        }
         put(p->pp_x, p->pp_y, p->pp_z, i, vsub(P(p, p->pp_x, p->pp_y, p->pp_z, i), vmul(n, wi * dl)));
         put(p->pp_x, p->pp_y, p->pp_z, j, vadd(P(p, p->pp_x, p->pp_y, p->pp_z, j), vmul(n, wj * dl)));
         p->dist_acc[e] += -dl * f->k;
@@ -2371,24 +2724,28 @@ static void solve_bends(phase* f)
             v3 centroid = vmul(vadd(vadd(P(p, p->pp_x, p->pp_y, p->pp_z, a), P(p, p->pp_x, p->pp_y, p->pp_z, b)),
                                     P(p, p->pp_x, p->pp_y, p->pp_z, c)), 1.0f / 3.0f);
             v3 d = vsub(P(p, p->pp_x, p->pp_y, p->pp_z, b), centroid);
-            float len = vlen(d);
-            if (len < 1e-9f)
+            float len = vlen_safe(d);
+            if (!(len >= 1e-9f) || !isfinite(len))
             {
                 continue;
             }
             float violation = len - target;
-            if (pass == 1 && violation <= 0.0f)
+            if (!isfinite(violation) || (pass == 1 && violation <= 0.0f))
             {
                 continue;
             }
-            float alpha = pass == 0 ? p->bend_compliance[k] / (f->h * f->h) : 0.0f;
+            float alpha = pass == 0 && p->bend_compliance[k] > 0.0f ? p->bend_compliance[k] / (f->h * f->h) : 0.0f;
             float den = (wa + 4.0f * wb + wc) / 9.0f + alpha;
-            if (den == 0.0f)
+            if (!(den > 0.0f) || !isfinite(den))
             {
                 continue;
             }
             v3 n = vmul(d, 1.0f / len);
             float dl = -violation / den;
+            if (!isfinite(dl))
+            {
+                continue;
+            }
             v3 ia = vmul(n, -dl / 3.0f), ib = vmul(n, 2.0f * dl / 3.0f), ic = vmul(n, -dl / 3.0f);
             put(p->pp_x, p->pp_y, p->pp_z, a, vadd(P(p, p->pp_x, p->pp_y, p->pp_z, a), vmul(ia, wa)));
             put(p->pp_x, p->pp_y, p->pp_z, b, vadd(P(p, p->pp_x, p->pp_y, p->pp_z, b), vmul(ib, wb)));
@@ -2414,21 +2771,21 @@ static void solve_tethers(phase* f)
         int32_t a = p->tether_att[t], b = p->tether_other[t];
         if (a < 0)
         {
-            continue; // a booking lane: it carries load up its route and bounds nothing
+            continue; // a booking lane: it routes load up its path and bounds nothing
         }
         float bound = p->tether_bound[t];
         if (b >= 0)
         {
             v3 pa = end_point(p, a), pb = end_point(p, b);
             v3 d = vsub(pa, pb);
-            float len = vlen(d);
-            if (len <= bound)
+            float len = vlen_safe(d);
+            if (!(len > bound) || !isfinite(len))
             {
                 continue;
             }
             v3 n = vmul(d, 1.0f / len);
             float den = end_w(p, a, pa, n) + end_w(p, b, pb, n);
-            if (den == 0.0f)
+            if (!(den > 0.0f) || !isfinite(den))
             {
                 continue;
             }
@@ -2443,14 +2800,14 @@ static void solve_tethers(phase* f)
         int32_t j = p->tether_particle[t];
         v3 at = end_point(p, a);
         v3 d = vsub(P(p, p->pp_x, p->pp_y, p->pp_z, j), at);
-        float len = vlen(d);
-        if (len <= bound)
+        float len = vlen_safe(d);
+        if (!(len > bound) || !isfinite(len))
         {
             continue;
         }
         v3 n = vmul(d, 1.0f / len);
         float den = p->w[j] + end_w(p, a, at, n);
-        if (den == 0.0f)
+        if (!(den > 0.0f) || !isfinite(den))
         {
             continue;
         }
@@ -2513,7 +2870,37 @@ void ymir_particles_substep(ymir_particles* p, float h, float gx, float gy, floa
     {
         return;
     }
-    phase f = {p, h, 1.0f / h, 1.0f / (h * h)};
+    if (!isfinite(h) || h <= 0.0f || !isfinite(gx) || !isfinite(gy) || !isfinite(gz))
+    {
+        for (int32_t k = 0; k < p->body_count; ++k)
+        {
+            memset(p->proxies[k].sub_impulse, 0, sizeof(p->proxies[k].sub_impulse));
+            memset(p->proxies[k].sub_angular, 0, sizeof(p->proxies[k].sub_angular));
+        }
+        return;
+    }
+    float hh = h * h;
+    if (!isfinite(hh) || hh <= 0.0f)
+    {
+        for (int32_t k = 0; k < p->body_count; ++k)
+        {
+            memset(p->proxies[k].sub_impulse, 0, sizeof(p->proxies[k].sub_impulse));
+            memset(p->proxies[k].sub_angular, 0, sizeof(p->proxies[k].sub_angular));
+        }
+        return;
+    }
+    float inv_h = 1.0f / h;
+    float k_force = 1.0f / hh;
+    if (!isfinite(inv_h) || !isfinite(k_force))
+    {
+        for (int32_t k = 0; k < p->body_count; ++k)
+        {
+            memset(p->proxies[k].sub_impulse, 0, sizeof(p->proxies[k].sub_impulse));
+            memset(p->proxies[k].sub_angular, 0, sizeof(p->proxies[k].sub_angular));
+        }
+        return;
+    }
+    phase f = {p, h, inv_h, k_force};
     v3 g = {gx, gy, gz};
     for (int32_t m = 0; m < p->kin_n; ++m) // a kinematic particle is where its anchor is at this substep's start pose
     {
@@ -2531,6 +2918,14 @@ void ymir_particles_substep(ymir_particles* p, float h, float gx, float gy, floa
         b->position[2] += h * b->velocity[2];
         v3 w = vmul((v3){b->angular_velocity[0], b->angular_velocity[1], b->angular_velocity[2]}, h);
         float* q = b->rotation;
+        float prev[4] = {q[0], q[1], q[2], q[3]};
+        float pn2 = prev[0] * prev[0] + prev[1] * prev[1] + prev[2] * prev[2] + prev[3] * prev[3];
+        if (!isfinite(pn2) || pn2 <= 0.0f)
+        {
+            q[0] = q[1] = q[2] = 0.0f;
+            q[3] = 1.0f;
+            continue;
+        }
         float dq[4] = {
             0.5f * (w.x * q[3] + w.y * q[2] - w.z * q[1]),
             0.5f * (w.y * q[3] + w.z * q[0] - w.x * q[2]),
@@ -2542,10 +2937,29 @@ void ymir_particles_substep(ymir_particles* p, float h, float gx, float gy, floa
             q[c] += dq[c];
             n2 += q[c] * q[c];
         }
-        float inv = 1.0f / sqrtf(n2);
-        for (int c = 0; c < 4; ++c)
+        float inv = isfinite(n2) && n2 > 0.0f ? 1.0f / sqrtf(n2) : 0.0f;
+        if (isfinite(inv) && inv > 0.0f)
         {
-            q[c] *= inv;
+            for (int c = 0; c < 4; ++c)
+            {
+                q[c] *= inv;
+            }
+        }
+        else
+        {
+            float pinv = 1.0f / sqrtf(pn2);
+            if (isfinite(pinv) && pinv > 0.0f)
+            {
+                for (int c = 0; c < 4; ++c)
+                {
+                    q[c] = prev[c] * pinv;
+                }
+            }
+            else
+            {
+                q[0] = q[1] = q[2] = 0.0f;
+                q[3] = 1.0f;
+            }
         }
     }
     for (int32_t m = 0; m < p->kin_n; ++m) // ... and where it is at the predicted pose, which the constraints read
@@ -2617,7 +3031,7 @@ static float wet_disc_radius(float volume);
 static double take_from_wet(ymir_particles* p, int32_t w, double keep, uint64_t step_count)
 {
     float was = p->wet_volume[w];
-    float kept = (float)((double)was * keep);
+    float kept = keep <= 0.0 ? 0.0f : (float)((double)was * keep);
     if (!(kept > 0.0f))
     {
         kill_wet(p, w, step_count);
@@ -2852,7 +3266,7 @@ static int wet_support_point(const ymir_particles* p, int32_t i, int32_t* body, 
         proxy_distance(b, P(p, p->pos_x, p->pos_y, p->pos_z, i), &n, &s);
         *point = qrot_inv(b->rotation, vsub(s, (v3){b->position[0], b->position[1], b->position[2]}));
         *particle = -1;
-        return 1;
+        return finite3(&point->x);
     }
     return *particle >= 0 && *particle < p->particle_count && p->particle_live[*particle];
 }
@@ -2872,6 +3286,12 @@ int32_t ymir_particles_settle(ymir_particles* p, int32_t n, const ymir_handle* h
             !wet_support_point(p, h[k].lane, &body, &particle, &pt))
         {
             return YMIR_PARTICLES_INVALID_ARGUMENT; // a particle named twice would settle its volume twice
+        }
+        float r2 = 2.0f * p->radius[h[k].lane];
+        float vol = r2 * r2 * r2;
+        if (!isfinite(vol) || !isfinite(wet_disc_radius(vol)))
+        {
+            return YMIR_PARTICLES_INVALID_ARGUMENT;
         }
         p->done[h[k].lane] = 1;
     }
@@ -2897,7 +3317,11 @@ int32_t ymir_particles_settle(ymir_particles* p, int32_t n, const ymir_handle* h
                 continue;
             }
             v3 c = {p->wet_x[w], p->wet_y[w], p->wet_z[w]};
-            float d = vlen(vsub(pt, c));
+            float d = vlen_safe(vsub(pt, c));
+            if (!isfinite(d))
+            {
+                continue;
+            }
             if (d <= p->wet_radius[w] && into < 0)
             {
                 into = w; // the lowest patch whose disc holds the point
@@ -2954,7 +3378,11 @@ int32_t ymir_particles_settle(ymir_particles* p, int32_t n, const ymir_handle* h
                     v3 base = p->pinned[wp] && anc >= 0 && anc < p->attachment_count ? end_point(p, anc) : P(p, p->pos_x, p->pos_y, p->pos_z, wp);
                     world = vadd(base, c);
                 }
-                float d = vlen(vsub(at, world));
+                float d = vlen_safe(vsub(at, world));
+                if (!isfinite(d))
+                {
+                    continue;
+                }
                 if (into < 0 || d < best)
                 {
                     into = w;
@@ -2991,15 +3419,46 @@ int32_t ymir_particles_settle(ymir_particles* p, int32_t n, const ymir_handle* h
         }
         else if (foreign)
         {
-            p->wet_volume[into] += volume;
+            float total = p->wet_volume[into] + volume;
+            p->wet_volume[into] = isfinite(total) && isfinite(wet_disc_radius(total)) ? total : p->wet_volume[into];
         }
         else
         {
-            float total = p->wet_volume[into] + volume;
-            p->wet_x[into] = (p->wet_x[into] * p->wet_volume[into] + pt.x * volume) / total; // centre: volume-weighted
-            p->wet_y[into] = (p->wet_y[into] * p->wet_volume[into] + pt.y * volume) / total;
-            p->wet_z[into] = (p->wet_z[into] * p->wet_volume[into] + pt.z * volume) / total;
-            p->wet_volume[into] = total;
+            float old_vol = p->wet_volume[into];
+            float total = old_vol + volume;
+            if (total > 0.0f && isfinite(total) && isfinite(wet_disc_radius(total)))
+            {
+                float wx = (p->wet_x[into] * old_vol + pt.x * volume) / total; // centre: volume-weighted
+                float wy = (p->wet_y[into] * old_vol + pt.y * volume) / total;
+                float wz = (p->wet_z[into] * old_vol + pt.z * volume) / total;
+                if (isfinite(wx) && isfinite(wy) && isfinite(wz))
+                {
+                    p->wet_x[into] = wx;
+                    p->wet_y[into] = wy;
+                    p->wet_z[into] = wz;
+                }
+                else
+                {
+                    double t = (double)volume / (double)total;
+                    p->wet_x[into] = (float)((double)p->wet_x[into] + ((double)pt.x - (double)p->wet_x[into]) * t);
+                    p->wet_y[into] = (float)((double)p->wet_y[into] + ((double)pt.y - (double)p->wet_y[into]) * t);
+                    p->wet_z[into] = (float)((double)p->wet_z[into] + ((double)pt.z - (double)p->wet_z[into]) * t);
+                }
+                p->wet_volume[into] = total;
+            }
+            else if (total > 0.0f)
+            {
+                // Overflowed volume/radius: keep volume finite and blend centre in double without inf/inf NaN.
+                double d_tot = (double)old_vol + (double)volume;
+                if (d_tot > 0.0 && isfinite(d_tot))
+                {
+                    double t = (double)volume / d_tot;
+                    p->wet_x[into] = (float)((double)p->wet_x[into] + ((double)pt.x - (double)p->wet_x[into]) * t);
+                    p->wet_y[into] = (float)((double)p->wet_y[into] + ((double)pt.y - (double)p->wet_y[into]) * t);
+                    p->wet_z[into] = (float)((double)p->wet_z[into] + ((double)pt.z - (double)p->wet_z[into]) * t);
+                }
+            }
+            // total == 0.0f (sub-threshold drop volumes): leave existing finite centre and 0 volume intact (no 0/0 NaN).
         }
         p->wet_radius[into] = wet_disc_radius(p->wet_volume[into]);
         if (out != NULL)

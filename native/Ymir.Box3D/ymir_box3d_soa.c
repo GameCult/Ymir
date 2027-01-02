@@ -533,7 +533,8 @@ typedef struct ymir_box3d_soa_shape_cast_hit
 #define YMIR_SOA_WRITE_LANES 6
 #define YMIR_SOA_CONTACT_IMPULSE_LANE (YMIR_SOA_STATE_LANES + YMIR_SOA_WRITE_LANES)
 #define YMIR_SOA_PARTICLE_IMPULSE_LANE (YMIR_SOA_CONTACT_IMPULSE_LANE + 1) // 3 lanes: x y z
-#define YMIR_SOA_BODY_FLOAT_LANES (YMIR_SOA_PARTICLE_IMPULSE_LANE + 3)
+#define YMIR_SOA_ZERO_WET_VOLUME_LANE (YMIR_SOA_PARTICLE_IMPULSE_LANE + 3) // 1 zero lane when particles == NULL
+#define YMIR_SOA_BODY_FLOAT_LANES (YMIR_SOA_ZERO_WET_VOLUME_LANE + 1)
 #define YMIR_SOA_JOINT_FLOAT_LANES 21
 
 typedef struct ymir_box3d_soa_world
@@ -550,6 +551,7 @@ typedef struct ymir_box3d_soa_world
     uint64_t* stable_id;
     uint32_t* kind;
     int32_t* parent;
+    uint32_t* parent_generation; // body_generation of parent when the child was created: breaks dangling lane aliasing and cycles
     int32_t* limb;
     int32_t* contact_count;
     uint64_t* material_id;
@@ -834,6 +836,7 @@ static void ymir_soa_free(ymir_box3d_soa_world* world)
     free(world->stable_id);
     free(world->kind);
     free(world->parent);
+    free(world->parent_generation);
     free(world->limb);
     free(world->contact_count);
     free(world->material_id);
@@ -892,7 +895,8 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
         !ymir_soa_finite(gravity_y) || !ymir_soa_finite(gravity_z) || !ymir_soa_finite(hit_threshold) ||
         hit_threshold < 0.0f || (particle_capacities != NULL && (particle_capacities->particles < 0 || particle_capacities->distances < 0 ||
                                  particle_capacities->bends < 0 || particle_capacities->attachments < 0 || particle_capacities->tethers < 0 ||
-                                 particle_capacities->materials < 0 || particle_capacities->fluid < 0 || particle_capacities->sensors < 0)))
+                                 particle_capacities->materials < 0 || particle_capacities->fluid < 0 || particle_capacities->wets < 0 ||
+                                 particle_capacities->sensors < 0)))
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
@@ -912,6 +916,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
     world->stable_id = (uint64_t*)calloc(n, sizeof(uint64_t));
     world->kind = (uint32_t*)calloc(n, sizeof(uint32_t));
     world->parent = (int32_t*)calloc(n, sizeof(int32_t));
+    world->parent_generation = (uint32_t*)calloc(n, sizeof(uint32_t));
     world->limb = (int32_t*)calloc(n, sizeof(int32_t));
     world->contact_count = (int32_t*)calloc(n, sizeof(int32_t));
     world->material_id = (uint64_t*)calloc(n, sizeof(uint64_t));
@@ -948,7 +953,8 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
     world->contact_scratch = (b3ContactData*)calloc(n, sizeof(b3ContactData));
     world->gravity = (b3Vec3){gravity_x, gravity_y, gravity_z};
     if (particle_capacities != NULL && (particle_capacities->particles > 0 || particle_capacities->distances > 0 || particle_capacities->bends > 0 ||
-                                       particle_capacities->attachments > 0 || particle_capacities->tethers > 0 || particle_capacities->materials > 0 || particle_capacities->fluid > 0))
+                                       particle_capacities->attachments > 0 || particle_capacities->tethers > 0 || particle_capacities->materials > 0 ||
+                                       particle_capacities->fluid > 0 || particle_capacities->wets > 0 || particle_capacities->sensors > 0))
     {
         world->particles = ymir_particles_create(particle_capacities, capacity);
         if (world->particles == NULL)
@@ -963,7 +969,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_create(
         world->body_removed_facts == NULL || world->body_removed_pending == NULL || world->joint_removed_facts == NULL ||
         world->joint_removed_pending == NULL || world->retired_shapes == NULL ||
         world->bodies == NULL || world->heightfields == NULL || world->meshes == NULL || world->stable_id == NULL || world->kind == NULL || world->parent == NULL ||
-        world->limb == NULL || world->size == NULL || world->lanes == NULL || world->joints == NULL || world->joint_kind == NULL ||
+        world->parent_generation == NULL || world->limb == NULL || world->size == NULL || world->lanes == NULL || world->joints == NULL || world->joint_kind == NULL ||
         world->joint_body_a == NULL || world->joint_body_b == NULL || world->joint_local_a == NULL || world->joint_local_origin_a == NULL ||
         world->joint_local_b == NULL || world->joint_lanes == NULL || world->joint_removed_at == NULL ||
         world->joint_generation == NULL)
@@ -1149,6 +1155,7 @@ static void ymir_soa_commit_static_slot(
     world->stable_id[slot] = stable_id;
     world->kind[slot] = kind;
     world->parent[slot] = -1;
+    world->parent_generation[slot] = 0u;
     world->limb[slot] = 0;
     world->contact_count[slot] = 0;
     world->material_id[slot] = material_id;
@@ -1258,6 +1265,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_body(
     world->stable_id[i] = d->stable_id;
     world->kind[i] = d->kind;
     world->parent[i] = d->parent;
+    world->parent_generation[i] = d->parent >= 0 ? world->body_generation[d->parent] : 0u;
     world->limb[i] = d->limb;
     world->contact_count[i] = 0;
     world->material_id[i] = ymir_soa_is_anchor(d->kind) ? 0 : d->material_id;
@@ -1916,7 +1924,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_add_joint(
     }
     b3Vec3 axis = {d->axis[0], d->axis[1], d->axis[2]};
     float length = sqrtf(b3Dot(axis, axis));
-    if (length < 1e-6f || (d->enable_limit != 0 && d->kind != YMIR_SOA_JOINT_WELD && d->lower > d->upper))
+    if (!ymir_soa_finite(length) || length < 1e-6f || (d->enable_limit != 0 && d->kind != YMIR_SOA_JOINT_WELD && d->lower > d->upper))
     {
         return YMIR_SOA_INVALID_ARGUMENT;
     }
@@ -2111,6 +2119,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_remove_body(ymir_box3d_soa_world* w
     world->kind[lane] = YMIR_SOA_KIND_REMOVED;
     world->stable_id[lane] = 0;
     world->parent[lane] = -1;
+    world->parent_generation[lane] = 0u;
     world->limb[lane] = 0;
     world->contact_count[lane] = 0;
     world->material_id[lane] = 0;
@@ -2385,6 +2394,7 @@ static void ymir_soa_gather_proxies(ymir_box3d_soa_world* world)
         {
             memset(b, 0, sizeof(*b));
             b->shape = YMIR_PROXY_NONE; // no shape: settle refuses it as a support, particles never touch it
+            b->rotation[3] = 1.0f;      // keep a unit quaternion so proxy integration never divides by 0
             continue;
         }
         b3BodyId body = world->bodies[i];
@@ -2403,9 +2413,15 @@ static void ymir_soa_gather_proxies(ymir_box3d_soa_world* world)
             b->size[k] = world->size[(size_t)k * (size_t)world->capacity + (size_t)i];
         }
         int root = i;
-        for (int hops = 0; hops < world->count && world->parent[root] >= 0; ++hops)
+        for (int hops = 0; hops < world->count; ++hops)
         {
-            root = world->parent[root]; // the limb tree's root: parents are earlier lanes, so the walk ends
+            int par = world->parent[root];
+            if (par < 0 || par >= world->count || world->kind[par] == YMIR_SOA_KIND_REMOVED ||
+                world->body_generation[par] != world->parent_generation[root])
+            {
+                break; // stop at removed or reused parent lanes so stale parent indices cannot alias or cycle
+            }
+            root = par;
         }
         b->root = root;
         b->position[0] = p.x; b->position[1] = p.y; b->position[2] = p.z;
@@ -2414,11 +2430,40 @@ static void ymir_soa_gather_proxies(ymir_box3d_soa_world* world)
         b->angular_velocity[0] = w.x; b->angular_velocity[1] = w.y; b->angular_velocity[2] = w.z;
         if (ymir_soa_is_dynamic(kind))
         {
-            b3Matrix3 m = b3Body_GetWorldInverseRotationalInertia(body);
-            b->inv_mass = 1.0f / b3Body_GetMass(body);
-            b->inv_inertia[0] = m.cx.x; b->inv_inertia[1] = m.cy.x; b->inv_inertia[2] = m.cz.x;
-            b->inv_inertia[3] = m.cy.y; b->inv_inertia[4] = m.cz.y; b->inv_inertia[5] = m.cz.z;
+            float mass = b3Body_GetMass(body);
+            float inv_mass = mass > 0.0f ? 1.0f / mass : 0.0f;
+            if (inv_mass > 0.0f && ymir_soa_finite(inv_mass))
+            {
+                b3Matrix3 m = b3Body_GetWorldInverseRotationalInertia(body);
+                b->inv_mass = inv_mass;
+                b->inv_inertia[0] = m.cx.x; b->inv_inertia[1] = m.cy.x; b->inv_inertia[2] = m.cz.x;
+                b->inv_inertia[3] = m.cy.y; b->inv_inertia[4] = m.cz.y; b->inv_inertia[5] = m.cz.z;
+            }
         }
+    }
+}
+
+// Refreshes each proxy's world position and rotation from Box3D after b3World_Step without clearing accumulated
+// impulses, so ymir_particles_end -> read_sensors evaluates true post-step poses even when live_particles == 0.
+static void ymir_soa_refresh_proxy_poses(ymir_box3d_soa_world* world)
+{
+    ymir_particles* pt = world->particles;
+    pt->body_count = world->count;
+    for (int i = 0; i < world->count; ++i)
+    {
+        ymir_particle_proxy* b = pt->proxies + i;
+        if (world->kind[i] == YMIR_SOA_KIND_REMOVED)
+        {
+            b->position[0] = b->position[1] = b->position[2] = 0.0f;
+            b->rotation[0] = b->rotation[1] = b->rotation[2] = 0.0f;
+            b->rotation[3] = 1.0f;
+            continue;
+        }
+        b3BodyId body = world->bodies[i];
+        b3Pos p = b3Body_GetPosition(body);
+        b3Quat q = b3Body_GetRotation(body);
+        b->position[0] = p.x; b->position[1] = p.y; b->position[2] = p.z;
+        b->rotation[0] = q.v.x; b->rotation[1] = q.v.y; b->rotation[2] = q.v.z; b->rotation[3] = q.s;
     }
 }
 
@@ -2492,6 +2537,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_step(ymir_box3d_soa_world* world, f
     b3World_Step(world->world_id, time_step, sub_step_count); // the particle substeps run inside it
     if (world->particles != NULL)
     {
+        ymir_soa_refresh_proxy_poses(world);
         ymir_particles_end(world->particles, sub_step_count);
         for (int i = 0; i < world->count; ++i)
         {
@@ -3156,6 +3202,7 @@ YMIR_EXPORT int32_t YMIR_CALL ymir_box3d_soa_get_view(const ymir_box3d_soa_world
         .particle_impulse_x = base + (YMIR_SOA_PARTICLE_IMPULSE_LANE + 0) * n,
         .particle_impulse_y = base + (YMIR_SOA_PARTICLE_IMPULSE_LANE + 1) * n,
         .particle_impulse_z = base + (YMIR_SOA_PARTICLE_IMPULSE_LANE + 2) * n,
+        .body_wet_volume = base + YMIR_SOA_ZERO_WET_VOLUME_LANE * n,
     };
     if (pt != NULL)
     {

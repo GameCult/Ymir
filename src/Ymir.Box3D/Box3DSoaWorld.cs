@@ -891,13 +891,13 @@ public readonly unsafe struct Box3DSoaView
     private ReadOnlySpan<T> Lane<T>(T* p, int n) where T : unmanaged
     {
         (_world ?? throw new InvalidOperationException("This Box3DSoaView has no world; take it from Box3DSoaWorld.View.")).ThrowIfDisposed();
-        return new(p, n);
+        return p == null || n <= 0 ? ReadOnlySpan<T>.Empty : new(p, n);
     }
 
     private Span<T> Write<T>(T* p, int n) where T : unmanaged
     {
         (_world ?? throw new InvalidOperationException("This Box3DSoaView has no world; take it from Box3DSoaWorld.View.")).ThrowIfDisposed();
-        return new(p, n);
+        return p == null || n <= 0 ? Span<T>.Empty : new(p, n);
     }
 
     internal Box3DSoaView(Box3DSoaViewNative v, Box3DSoaWorld world)
@@ -1436,6 +1436,7 @@ public sealed class Box3DSoaWorld : IDisposable
         ReadOnlySpan<float> heights, int countX, int countZ,
         (float X, float Y, float Z) scale, float minHeight, float maxHeight)
     {
+        EnsureNativeAbi();
         if (countX >= 2 && countZ >= 2 && (long)heights.Length != (long)countX * countZ)
             throw new ArgumentException("Heights length must equal countX * countZ.", nameof(heights));
         fixed (float* h = heights)
@@ -1453,6 +1454,7 @@ public sealed class Box3DSoaWorld : IDisposable
     public static unsafe Box3DCompiledMesh CompileMesh(
         ReadOnlySpan<Vector3> vertices, ReadOnlySpan<int> triangleIndices)
     {
+        EnsureNativeAbi();
         if (Unsafe.SizeOf<Vector3>() != sizeof(float) * 3)
             throw new InvalidOperationException("Unexpected Vector3 layout.");
         if (triangleIndices.Length % 3 != 0)
@@ -2091,12 +2093,25 @@ public sealed class Box3DSoaWorld : IDisposable
     {
         ObjectDisposedException.ThrowIf(_handle == 0, this);
         if (!patches.IsEmpty && patches.Length < particles.Length) throw new ArgumentException("One handle per particle.", nameof(patches));
-        Span<Box3DSoaParticleHandle> native = particles.Length <= 16 ? stackalloc Box3DSoaParticleHandle[particles.Length] : new Box3DSoaParticleHandle[particles.Length];
-        fixed (Box3DSoaParticleHandle* h = particles)
-        fixed (Box3DSoaParticleHandle* o = native)
-            Check(Box3DSoaNative.ymir_box3d_soa_settle(_handle, particles.Length, h, patches.IsEmpty ? null : o));
-        for (var i = 0; i < patches.Length && i < native.Length; i++)
-            patches[i] = new Box3DSoaConstraintHandle(Box3DSoaConstraintType.Wet, native[i].Lane, native[i].Generation);
+        Box3DSoaParticleHandle[]? rented = null;
+        Span<Box3DSoaParticleHandle> stack = !patches.IsEmpty && particles.Length <= 256 ? stackalloc Box3DSoaParticleHandle[particles.Length] : Span<Box3DSoaParticleHandle>.Empty;
+        try
+        {
+            Span<Box3DSoaParticleHandle> native = patches.IsEmpty
+                ? Span<Box3DSoaParticleHandle>.Empty
+                : particles.Length <= 256
+                    ? stack
+                    : (rented = ArrayPool<Box3DSoaParticleHandle>.Shared.Rent(particles.Length)).AsSpan(0, particles.Length);
+            fixed (Box3DSoaParticleHandle* h = particles)
+            fixed (Box3DSoaParticleHandle* o = native)
+                Check(Box3DSoaNative.ymir_box3d_soa_settle(_handle, particles.Length, h, patches.IsEmpty ? null : o));
+            for (var i = 0; i < patches.Length && i < native.Length; i++)
+                patches[i] = new Box3DSoaConstraintHandle(Box3DSoaConstraintType.Wet, native[i].Lane, native[i].Generation);
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<Box3DSoaParticleHandle>.Shared.Return(rented);
+        }
     }
 
     /// <summary>
@@ -2111,16 +2126,27 @@ public sealed class Box3DSoaWorld : IDisposable
         ObjectDisposedException.ThrowIf(_handle == 0, this);
         if (sensors.Length != volumes.Length) throw new ArgumentException("One volume per sensor.", nameof(volumes));
         if (!taken.IsEmpty && taken.Length < sensors.Length) throw new ArgumentException("One taken per sensor.", nameof(taken));
-        Span<Box3DSoaParticleHandle> native = sensors.Length <= 16 ? stackalloc Box3DSoaParticleHandle[sensors.Length] : new Box3DSoaParticleHandle[sensors.Length];
-        for (var i = 0; i < sensors.Length; i++)
+        Box3DSoaParticleHandle[]? rented = null;
+        Span<Box3DSoaParticleHandle> stack = sensors.Length <= 256 ? stackalloc Box3DSoaParticleHandle[sensors.Length] : Span<Box3DSoaParticleHandle>.Empty;
+        try
         {
-            if (sensors[i].Type != Box3DSoaConstraintType.Sensor) throw new ArgumentException("Sensors only.", nameof(sensors));
-            native[i] = new Box3DSoaParticleHandle(sensors[i].Lane, sensors[i].Generation);
+            Span<Box3DSoaParticleHandle> native = sensors.Length <= 256
+                ? stack
+                : (rented = ArrayPool<Box3DSoaParticleHandle>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
+            for (var i = 0; i < sensors.Length; i++)
+            {
+                if (sensors[i].Type != Box3DSoaConstraintType.Sensor) throw new ArgumentException("Sensors only.", nameof(sensors));
+                native[i] = new Box3DSoaParticleHandle(sensors[i].Lane, sensors[i].Generation);
+            }
+            fixed (Box3DSoaParticleHandle* h = native)
+            fixed (float* v = volumes)
+            fixed (float* t = taken)
+                Check(Box3DSoaNative.ymir_box3d_soa_take_wet(_handle, native.Length, h, v, taken.IsEmpty ? null : t));
         }
-        fixed (Box3DSoaParticleHandle* h = native)
-        fixed (float* v = volumes)
-        fixed (float* t = taken)
-            Check(Box3DSoaNative.ymir_box3d_soa_take_wet(_handle, native.Length, h, v, taken.IsEmpty ? null : t));
+        finally
+        {
+            if (rented is not null) ArrayPool<Box3DSoaParticleHandle>.Shared.Return(rented);
+        }
     }
 
     /// <summary>
@@ -2134,16 +2160,18 @@ public sealed class Box3DSoaWorld : IDisposable
         if (!handles.IsEmpty && handles.Length < sensors.Length) throw new ArgumentException("One handle per sensor.", nameof(handles));
         Box3DSoaSensorDesc[]? rentedDesc = null;
         Box3DSoaParticleHandle[]? rentedHandles = null;
-        Span<Box3DSoaSensorDesc> desc = sensors.Length <= 256
-            ? stackalloc Box3DSoaSensorDesc[sensors.Length]
-            : (rentedDesc = ArrayPool<Box3DSoaSensorDesc>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
-        Span<Box3DSoaParticleHandle> native = handles.IsEmpty
-            ? Span<Box3DSoaParticleHandle>.Empty
-            : sensors.Length <= 256
-                ? stackalloc Box3DSoaParticleHandle[sensors.Length]
-                : (rentedHandles = ArrayPool<Box3DSoaParticleHandle>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
+        Span<Box3DSoaSensorDesc> stackDesc = sensors.Length <= 256 ? stackalloc Box3DSoaSensorDesc[sensors.Length] : Span<Box3DSoaSensorDesc>.Empty;
+        Span<Box3DSoaParticleHandle> stackHandles = !handles.IsEmpty && sensors.Length <= 256 ? stackalloc Box3DSoaParticleHandle[sensors.Length] : Span<Box3DSoaParticleHandle>.Empty;
         try
         {
+            Span<Box3DSoaSensorDesc> desc = sensors.Length <= 256
+                ? stackDesc
+                : (rentedDesc = ArrayPool<Box3DSoaSensorDesc>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
+            Span<Box3DSoaParticleHandle> native = handles.IsEmpty
+                ? Span<Box3DSoaParticleHandle>.Empty
+                : sensors.Length <= 256
+                    ? stackHandles
+                    : (rentedHandles = ArrayPool<Box3DSoaParticleHandle>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
             for (var i = 0; i < desc.Length; i++)
                 desc[i] = new Box3DSoaSensorDesc { Body = sensors[i].Body, PointX = sensors[i].Point.X, PointY = sensors[i].Point.Y, PointZ = sensors[i].Point.Z, Radius = sensors[i].Radius };
             fixed (Box3DSoaSensorDesc* d = desc)
