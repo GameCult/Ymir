@@ -1144,12 +1144,6 @@ public readonly unsafe struct Box3DSoaView
 }
 
 /// <summary>
-/// A headless 3D Box3D world: N bodies stepped deterministically (one worker, fixed order) with a
-/// structure-of-arrays state view read in place. Ymir writes no solver; Box3D decides everything.
-/// Not thread-safe: Dispose must not race Step or a lane read. Dispose frees the native world; an
-/// undisposed world leaks it (no finalizer by design in this cut).
-/// </summary>
-/// <summary>
 /// Opaque native handle to an off-thread compiled Box3D heightfield BVH.
 /// Thread-safe to compile and dispose; ownership transfers to <see cref="Box3DSoaWorld"/>
 /// when accepted by <see cref="Box3DSoaWorld.AddStaticHeightField(ulong, ValueTuple{float, float, float}, Box3DCompiledHeightField, float, float, ulong)"/>
@@ -1315,6 +1309,12 @@ public sealed class Box3DCompiledMesh : IDisposable
     }
 }
 
+/// <summary>
+/// A headless 3D Box3D world: N bodies stepped deterministically (one worker, fixed order) with a
+/// structure-of-arrays state view read in place. Ymir writes no solver; Box3D decides everything.
+/// Not thread-safe: Dispose must not race Step or a lane read. Dispose frees the native world; an
+/// undisposed world leaks it (no finalizer by design in this cut).
+/// </summary>
 public sealed class Box3DSoaWorld : IDisposable
 {
     private const uint ExpectedAbi = 24;
@@ -2132,15 +2132,31 @@ public sealed class Box3DSoaWorld : IDisposable
     {
         ObjectDisposedException.ThrowIf(_handle == 0, this);
         if (!handles.IsEmpty && handles.Length < sensors.Length) throw new ArgumentException("One handle per sensor.", nameof(handles));
-        var desc = new Box3DSoaSensorDesc[sensors.Length];
-        for (var i = 0; i < desc.Length; i++)
-            desc[i] = new Box3DSoaSensorDesc { Body = sensors[i].Body, PointX = sensors[i].Point.X, PointY = sensors[i].Point.Y, PointZ = sensors[i].Point.Z, Radius = sensors[i].Radius };
-        var native = new Box3DSoaParticleHandle[sensors.Length];
-        fixed (Box3DSoaSensorDesc* d = desc)
-        fixed (Box3DSoaParticleHandle* o = native)
-            Check(Box3DSoaNative.ymir_box3d_soa_create_sensors(_handle, desc.Length, d, handles.IsEmpty ? null : o));
-        for (var i = 0; i < handles.Length && i < native.Length; i++)
-            handles[i] = new Box3DSoaConstraintHandle(Box3DSoaConstraintType.Sensor, native[i].Lane, native[i].Generation);
+        Box3DSoaSensorDesc[]? rentedDesc = null;
+        Box3DSoaParticleHandle[]? rentedHandles = null;
+        Span<Box3DSoaSensorDesc> desc = sensors.Length <= 256
+            ? stackalloc Box3DSoaSensorDesc[sensors.Length]
+            : (rentedDesc = ArrayPool<Box3DSoaSensorDesc>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
+        Span<Box3DSoaParticleHandle> native = handles.IsEmpty
+            ? Span<Box3DSoaParticleHandle>.Empty
+            : sensors.Length <= 256
+                ? stackalloc Box3DSoaParticleHandle[sensors.Length]
+                : (rentedHandles = ArrayPool<Box3DSoaParticleHandle>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
+        try
+        {
+            for (var i = 0; i < desc.Length; i++)
+                desc[i] = new Box3DSoaSensorDesc { Body = sensors[i].Body, PointX = sensors[i].Point.X, PointY = sensors[i].Point.Y, PointZ = sensors[i].Point.Z, Radius = sensors[i].Radius };
+            fixed (Box3DSoaSensorDesc* d = desc)
+            fixed (Box3DSoaParticleHandle* o = native)
+                Check(Box3DSoaNative.ymir_box3d_soa_create_sensors(_handle, desc.Length, d, handles.IsEmpty ? null : o));
+            for (var i = 0; i < handles.Length && i < native.Length; i++)
+                handles[i] = new Box3DSoaConstraintHandle(Box3DSoaConstraintType.Sensor, native[i].Lane, native[i].Generation);
+        }
+        finally
+        {
+            if (rentedDesc is not null) ArrayPool<Box3DSoaSensorDesc>.Shared.Return(rentedDesc);
+            if (rentedHandles is not null) ArrayPool<Box3DSoaParticleHandle>.Shared.Return(rentedHandles);
+        }
     }
 
     /// <summary>Removes one constraint.</summary>
