@@ -205,6 +205,33 @@ public sealed partial class Box3DSoaFluidTests
     }
 
     [Fact]
+    public void CreateSensors_pools_batches_over_stackalloc_cap()
+    {
+        const int Batch = 300;
+        using var world = FluidWorld(0, 2, gravityY: -9.81f, sensors: Batch * 2);
+        world.AddStaticBox(1, (0f, -0.5f, 0f), (0.5f, 0.5f, 0.5f), friction: 0.3f);
+        var spec = Enumerable.Range(0, Batch)
+            .Select(i => (0, (i * 0.01f, 0.5f, -i * 0.02f), 0.1f + i * 0.001f))
+            .ToArray();
+        var handles = new Box3DSoaConstraintHandle[Batch];
+        world.CreateSensors(spec, handles);
+        Assert.Equal(Enumerable.Range(0, Batch), handles.Select(x => x.Lane));
+        Assert.All(handles, x => Assert.Equal(Box3DSoaConstraintType.Sensor, x.Type));
+        Assert.Equal(Batch, world.FreeSensorSlots);
+        var view = world.View;
+        for (var i = 0; i < Batch; i++)
+        {
+            Assert.Equal(spec[i].Item2.Item1, view.SensorX[i]);
+            Assert.Equal(spec[i].Item2.Item2, view.SensorY[i]);
+            Assert.Equal(spec[i].Item2.Item3, view.SensorZ[i]);
+            Assert.Equal(spec[i].Item3, view.SensorRadius[i]);
+        }
+        // Empty handles span exercises the pooled descriptor path without renting a native handle buffer.
+        world.CreateSensors(spec);
+        Assert.Equal(0, world.FreeSensorSlots);
+    }
+
+    [Fact]
     public void Sensors_move_nothing()
     {
         // The same pool with and without four sensors steps to the same bytes in every other lane.

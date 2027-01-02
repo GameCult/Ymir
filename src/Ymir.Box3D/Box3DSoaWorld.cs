@@ -2132,18 +2132,19 @@ public sealed class Box3DSoaWorld : IDisposable
     {
         ObjectDisposedException.ThrowIf(_handle == 0, this);
         if (!handles.IsEmpty && handles.Length < sensors.Length) throw new ArgumentException("One handle per sensor.", nameof(handles));
+        const int StackAllocCap = 128;
         Box3DSoaSensorDesc[]? rentedDesc = null;
         Box3DSoaParticleHandle[]? rentedHandles = null;
-        Span<Box3DSoaSensorDesc> desc = sensors.Length <= 256
-            ? stackalloc Box3DSoaSensorDesc[sensors.Length]
-            : (rentedDesc = ArrayPool<Box3DSoaSensorDesc>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
-        Span<Box3DSoaParticleHandle> native = handles.IsEmpty
-            ? Span<Box3DSoaParticleHandle>.Empty
-            : sensors.Length <= 256
-                ? stackalloc Box3DSoaParticleHandle[sensors.Length]
-                : (rentedHandles = ArrayPool<Box3DSoaParticleHandle>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
         try
         {
+            Span<Box3DSoaSensorDesc> desc = sensors.Length <= StackAllocCap
+                ? stackalloc Box3DSoaSensorDesc[sensors.Length]
+                : (rentedDesc = ArrayPool<Box3DSoaSensorDesc>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
+            Span<Box3DSoaParticleHandle> native = handles.IsEmpty
+                ? Span<Box3DSoaParticleHandle>.Empty
+                : sensors.Length <= StackAllocCap
+                    ? stackalloc Box3DSoaParticleHandle[sensors.Length]
+                    : (rentedHandles = ArrayPool<Box3DSoaParticleHandle>.Shared.Rent(sensors.Length)).AsSpan(0, sensors.Length);
             for (var i = 0; i < desc.Length; i++)
                 desc[i] = new Box3DSoaSensorDesc { Body = sensors[i].Body, PointX = sensors[i].Point.X, PointY = sensors[i].Point.Y, PointZ = sensors[i].Point.Z, Radius = sensors[i].Radius };
             fixed (Box3DSoaSensorDesc* d = desc)
