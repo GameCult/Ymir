@@ -2749,12 +2749,12 @@ static void read_sensors(ymir_particles* p)
 
 void ymir_particles_end(ymir_particles* p, int32_t substeps)
 {
-    if (p == NULL)
+    if (p == NULL || substeps <= 0)
     {
         return;
     }
     read_sensors(p);
-    if (p->live_particles == 0 || substeps <= 0)
+    if (p->live_particles == 0)
     {
         return;
     }
@@ -2935,6 +2935,10 @@ int32_t ymir_particles_settle(ymir_particles* p, int32_t n, const ymir_handle* h
                 v3 world;
                 if (p->wet_body[w] >= 0)
                 {
+                    if (p->wet_body[w] >= p->body_count || p->wet_body[w] >= p->body_capacity)
+                    {
+                        continue;
+                    }
                     const ymir_particle_proxy* b = p->proxies + p->wet_body[w];
                     world = vadd((v3){b->position[0], b->position[1], b->position[2]}, qrot(b->rotation, c));
                 }
@@ -2946,7 +2950,8 @@ int32_t ymir_particles_settle(ymir_particles* p, int32_t n, const ymir_handle* h
                         continue;
                     }
                     // a pinned particle's pos is stale: it is where its anchor holds it now
-                    v3 base = p->pinned[wp] && p->anchor[wp] >= 0 ? end_point(p, p->anchor[wp]) : P(p, p->pos_x, p->pos_y, p->pos_z, wp);
+                    int32_t anc = p->anchor[wp];
+                    v3 base = p->pinned[wp] && anc >= 0 && anc < p->attachment_count ? end_point(p, anc) : P(p, p->pos_x, p->pos_y, p->pos_z, wp);
                     world = vadd(base, c);
                 }
                 float d = vlen(vsub(at, world));
